@@ -220,4 +220,9 @@ function seedDefaults() {
   }
 }
 
-module.exports = { db, initSchema, migrate, seedDefaults, DB_PATH };
+// v166: إعدادات التشغيل التي يقرأها app.js (cfg.PORT / cfg.NODE_ENV).
+//   كانت مفقودة من صادرات هذا الملف في النسخة المرجعية، فكان الخادم يستمع على منفذٍ undefined.
+const PORT = process.env.PORT || 3000;
+const NODE_ENV = process.env.NODE_ENV || 'production';
+
+module.exports = { db, initSchema, migrate, seedDefaults, DB_PATH, PORT, NODE_ENV };

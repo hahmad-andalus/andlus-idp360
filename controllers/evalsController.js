@@ -29,7 +29,8 @@ function getEmployeeEval(req, res) {
   if (!perm.canReadEmployee(actor, target)) return res.json(EMPTY_EVAL());
 
   const rows = db.prepare('SELECT party, rater_id, round, comp_key, item_index, score FROM eval_scores WHERE employee_id = ?').all(empId);
-  res.json(buildEvalPayload(rows, canSeeRaterDetail(req.user.role)));
+  const wRows = db.prepare('SELECT party, comp_key, witness_text, file_name, file_type, file_data FROM eval_witnesses WHERE employee_id = ?').all(empId);
+  res.json(buildEvalPayload(rows, canSeeRaterDetail(req.user.role), wRows));
 }
 
 // ─── قراءة تقييمات الجميع دفعةً واحدة ───
@@ -49,13 +50,22 @@ function listAllEvals(req, res) {
     list.push(r);
   }
 
+  // v168: نُحمّل كل شواهد التقييم دفعةً واحدة ونُجمّعها حسب الموظف (لا N+1)
+  const wAll = db.prepare('SELECT employee_id, party, comp_key, witness_text, file_name, file_type, file_data FROM eval_witnesses').all();
+  const wByEmp = new Map();
+  for (const w of wAll) {
+    let list = wByEmp.get(w.employee_id);
+    if (!list) wByEmp.set(w.employee_id, list = []);
+    list.push(w);
+  }
+
   const evals = {};
   for (const u of perm.loadAllUsers()) {
     if (u.role === 'admin') continue;                 // مدير النظام لا يُقيَّم
     // غير المخوّل يحصل على هيكل فارغ لا على 403 — لنفس سبب المسار المفرد:
     // رفض موظف واحد كان سيُسقط تحميل الشاشة كاملاً.
     evals[u.id] = perm.canReadEmployee(actor, u)
-      ? buildEvalPayload(byEmp.get(u.id) || [], canSeeDetail)
+      ? buildEvalPayload(byEmp.get(u.id) || [], canSeeDetail, wByEmp.get(u.id) || [])
       : EMPTY_EVAL();
   }
   res.json({ evals });
@@ -64,7 +74,8 @@ function listAllEvals(req, res) {
 const canSeeRaterDetail = (role) => ['stage_mgr', 'branch_mgr', 'admin'].includes(role);
 
 // يبني ردّ التقييم من صفوف درجات موظف واحد (مصدر واحد للمنطق يشترك فيه المساران)
-function buildEvalPayload(rows, canSeeDetail) {
+// witnessRows (اختياري): صفوف eval_witnesses لهذا الموظف — تُرفَق تحت __witnesses/__witnessFiles
+function buildEvalPayload(rows, canSeeDetail, witnessRows) {
   const ANON = ['peer', 'subordinate', 'beneficiary'];
   const build = (roundRows) => {
     const result = { self:{}, peer:{}, supervisor:{}, stage_mgr:{}, subordinate:{}, beneficiary:{} };
@@ -88,6 +99,25 @@ function buildEvalPayload(rows, canSeeDetail) {
   const r2rows = rows.filter(r => r.round === 2);
   const result = r1.result;
   const raters = r1.raters;
+
+  // v168: نُرفِق الشواهد (نصّاً وملفّاً) على الطرفين المعنيّين (المتابع/المدير المباشر)
+  //   بالبنية التي تقرؤها الواجهة: result[party].__witnesses[comp__idx] و__witnessFiles.
+  if (witnessRows && witnessRows.length) {
+    for (const w of witnessRows) {
+      const party = w.party;
+      if (!result[party]) continue; // طرف غير معروف — تجاهل بأمان
+      if (w.witness_text) {
+        if (!result[party].__witnesses) result[party].__witnesses = {};
+        result[party].__witnesses[w.comp_key] = w.witness_text;
+      }
+      if (w.file_data) {
+        if (!result[party].__witnessFiles) result[party].__witnessFiles = {};
+        result[party].__witnessFiles[w.comp_key] = {
+          name: w.file_name || '', type: w.file_type || '', data: w.file_data,
+        };
+      }
+    }
+  }
 
   // ب-4: إن وُجدت درجات جولة ثانية، نضيفها تحت __r2 (نفس بنية الواجهة)
   if (r2rows.length) result.__r2 = build(r2rows).result;
@@ -143,6 +173,15 @@ function saveEval(req, res) {
   }
   const rnd = Number(round) === 2 ? 2 : 1;
 
+  // v168: الواجهة تُدرج الشواهد داخل كائن الدرجات نفسه (scores.__witnesses / scores.__witnessFiles)
+  //   لأنّ الطبقة المباشرة ترسل كائن الطرف كاملاً كـ scores ولا تملأ req.body.witnesses.
+  //   لذا نقرؤها من scores أولاً (ونقبل req.body.witnesses احتياطاً للتوافق).
+  //   المفتاح هو «مفتاح الجدارة__رقم البند» ويُحفظ كما هو في عمود comp_key.
+  const witnessText  = (scores && scores.__witnesses)     || witnesses || {};
+  const witnessFiles = (scores && scores.__witnessFiles)  || {};
+  // ننظّف الحقول الخاصّة من scores كي لا تُعامَل كجدارات في حلقة الإدراج أدناه
+  if (scores) { delete scores.__witnesses; delete scores.__witnessFiles; }
+
   // صلاحية الكتابة: لا يُكتب طرف إلا من صاحب العلاقة الفعلية به.
   // (الواجهة تُخفي الأزرار، وهذا ما يمنع فعلاً عند استدعاء الـ API مباشرة.)
   const actor = perm.loadUser(req.user.id);
@@ -172,9 +211,19 @@ function saveEval(req, res) {
     }
     // الشواهد (للمتابع/المدير المباشر) — الجولة الأولى فقط للتبسيط
     if ((party === 'supervisor' || party === 'stage_mgr') && rnd === 1) {
-      const insW = db.prepare('INSERT OR REPLACE INTO eval_witnesses (employee_id,party,comp_key,witness_text) VALUES (?,?,?,?)');
-      for (const comp of Object.keys(witnesses)) {
-        if (witnesses[comp]) insW.run(empId, party, comp, witnesses[comp]);
+      // v168: نُعيد بناء شواهد هذا الطرف كاملةً (نحذف القديمة ثم نُدرج الواردة)
+      //   كي يُحذف شاهدٌ أزاله المقيّم ولا يبقى عالقاً. يشمل النصّ والملفّ معاً.
+      db.prepare('DELETE FROM eval_witnesses WHERE employee_id=? AND party=?').run(empId, party);
+      const insW = db.prepare('INSERT OR REPLACE INTO eval_witnesses (employee_id,party,comp_key,witness_text,file_data,file_name,file_type) VALUES (?,?,?,?,?,?,?)');
+      // نجمع كل المفاتيح التي لها نصّ أو ملفّ
+      const keys = new Set([...Object.keys(witnessText || {}), ...Object.keys(witnessFiles || {})]);
+      for (const key of keys) {
+        const text = (witnessText && witnessText[key]) ? String(witnessText[key]) : '';
+        const f = (witnessFiles && witnessFiles[key]) || null;
+        const hasFile = !!(f && f.data);
+        if (!text.trim() && !hasFile) continue; // لا نصّ ولا ملفّ ⇒ تجاهل
+        insW.run(empId, party, key, text || null,
+          hasFile ? f.data : null, hasFile ? (f.name || '') : null, hasFile ? (f.type || '') : null);
       }
     }
   });

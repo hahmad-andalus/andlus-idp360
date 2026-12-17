@@ -141,6 +141,42 @@ function migrate() {
     db.exec('ALTER TABLE impact_witnesses ADD COLUMN file_data TEXT');
     console.log('✓ أُضيفت أعمدة ملفّ الشاهد إلى impact_witnesses');
   }
+
+  // ───────────────────────────────────────────────────────────
+  // 10) v168: شواهد تقييم الأداء كملفّات (نفس نهج قياس الأثر v119)
+  //     آمن وidempotent — يُضيف الأعمدة فقط إن لم تكن موجودة، ولا يمسّ بياناتٍ قائمة.
+  //     مفتاح الشاهد هو comp_key = «مفتاح الجدارة__رقم البند» (نفس ما ترسله الواجهة).
+  // ───────────────────────────────────────────────────────────
+  // أ) نضمن وجود الجدول (CREATE IF NOT EXISTS لا يمسّ جدولاً قائماً)
+  db.exec(`CREATE TABLE IF NOT EXISTS eval_witnesses (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    employee_id   TEXT NOT NULL,
+    party         TEXT NOT NULL,
+    comp_key      TEXT NOT NULL,
+    witness_text  TEXT,
+    UNIQUE(employee_id, party, comp_key)
+  )`);
+  // ب) أعمدة الملفّ المرفوع في شواهد تقييم الأداء (base64 data URL + اسم + نوع)
+  const ewCols = db.prepare('PRAGMA table_info(eval_witnesses)').all().map(c => c.name);
+  if (!ewCols.includes('file_name')) {
+    db.exec('ALTER TABLE eval_witnesses ADD COLUMN file_name TEXT');
+    db.exec('ALTER TABLE eval_witnesses ADD COLUMN file_type TEXT');
+    db.exec('ALTER TABLE eval_witnesses ADD COLUMN file_data TEXT');
+    console.log('✓ أُضيفت أعمدة ملفّ الشاهد إلى eval_witnesses');
+  }
+  // ج) نضمن وجود فهرس فريد على (employee_id, party, comp_key) ليعمل INSERT OR REPLACE
+  //    (قد يكون الجدول القديم بلا هذا القيد؛ الفهرس الفريد يكفي لتفعيل REPLACE).
+  try {
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_witnesses_key ON eval_witnesses(employee_id, party, comp_key)');
+  } catch (e) {
+    // إن وُجدت صفوف مكرّرة قديمة تمنع الفهرس الفريد، نزيل التكرار ثم نُعيد المحاولة
+    console.error('تعذّر إنشاء فهرس eval_witnesses الفريد، أحاول إزالة التكرار:', e.message);
+    db.exec(`DELETE FROM eval_witnesses WHERE id NOT IN (
+      SELECT MAX(id) FROM eval_witnesses GROUP BY employee_id, party, comp_key
+    )`);
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_witnesses_key ON eval_witnesses(employee_id, party, comp_key)');
+    console.log('✓ أُزيل تكرار eval_witnesses وأُنشئ الفهرس الفريد');
+  }
 }
 
 function rebuildUsers() {

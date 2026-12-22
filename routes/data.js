@@ -9,6 +9,7 @@ const bulkIdp = require('../controllers/bulkIdpController'); // v150: الاست
 const impact = require('../controllers/impactController');
 const data = require('../controllers/dataController');
 const licenses = require('../controllers/licensesController');
+const gallup = require('../controllers/gallupController'); // v170: استبانة جالوب
 
 // كل المسارات تتطلّب مصادقة
 router.use(requireAuth);
@@ -74,5 +75,14 @@ router.put('/licenses/:employeeId', licenses.saveLicense);
 // نوافذ حصر الرخصة لكل فرع — الفتح/الغلق لمدير النظام فقط
 router.get('/license-windows', licenses.getLicenseWindows);
 router.post('/license-windows', requireRole('admin'), licenses.setLicenseWindow);
+
+// ─── v170: استبانة جالوب Q12 (جودة بيئة العمل) ───
+// المسارات الثابتة أوّلاً؛ ثمّ :term للحفظ. القراءة/التحليل مُرشَّحة بالصلاحيات داخليّاً.
+router.get('/gallup/status', gallup.getStatus);        // حالة المستخدم الحالي
+router.get('/gallup/analysis', gallup.getAnalysis);    // التحليل المجمّع (مستثنون/admin)
+router.get('/gallup/scopes', gallup.getScopes);        // خيارات التصفية ضمن نطاقه
+router.get('/gallup/windows', gallup.getWindows);       // حالة النوافذ
+router.post('/gallup/windows', requireRole('admin'), gallup.setWindow); // فتح/إغلاق — المدير فقط
+router.post('/gallup/:term', gallup.saveResponse);     // حفظ إجابة الموظّف (دفعةً واحدة)
 
 module.exports = router;

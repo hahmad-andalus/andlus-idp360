@@ -287,9 +287,6 @@
     intcourses_360c: 'intcourses',
     // قاموس الترجمة الإنجليزية (ثنائية اللغة): عربي → إنجليزي، يديره مدير النظام
     i18n_360c: 'i18n',
-    // v140: مفاتيح تفعيل الخصائص المركزية (يديرها مدير النظام) — مثل: التعديل بعد الاعتماد،
-    //   التراجع عن الاعتماد النهائي. الغياب = مفعّل (افتراضي مفتوح، فلا يكسر النشر سلوكاً قائماً).
-    featureFlags_360c: 'featureFlags',
   };
 
   // مسار /settings يُعيد كتلة الإعدادات كاملة (~9KB) لا مفتاحاً واحداً، وكانت
@@ -349,8 +346,6 @@
     getEval: (empId) => call('GET', '/evals/' + empId),
     // الخطط
     saveIdp: (empId, idp) => call('PUT', '/idps/' + empId, idp),
-    // v150: الاستبدال الجماعي لبنود الخطط (مدير النظام) — معاينة أو تنفيذ
-    bulkReplaceIdp: (payload) => call('POST', '/idps/bulk-replace', payload),
     // قياس الأثر
     saveImpact: (empId, rowId, data) => call('PUT', '/impact/' + empId + '/' + rowId, data),
     // الاعتمادات وطلبات التعديل والدورات والقراءات
@@ -358,8 +353,6 @@
     setEditRequest: (b) => call('POST', '/edit-requests', b),
     setCourse: (b) => call('POST', '/courses', b),
     setReading: (key) => call('POST', '/readings', { key }),
-    // v148: جلب مرفق رخصة موظفٍ واحد عند الطلب فقط (لا تُنقل الصور في قائمة الرخص)
-    getLicenseAttachment: async (empId) => (await call('GET', '/licenses/' + encodeURIComponent(empId) + '/attachment')).attachment,
     // ج-1: طلبات فتح الحسابات
     listAccountRequests: async () => (await call('GET', '/account-requests')).requests,
     createAccountRequest: (b) => call('POST', '/account-requests', b),
@@ -374,13 +367,30 @@
       supervisorType: u.supervisor_type, supervisorId: u.supervisor_id,
       stageManagerId: u.stage_manager_id,
       branches: u.branches || [], stages: u.stages || [], peerIds: u.peerIds || [],
-      // v134: حقلا المشرف التعليمي للمسار العالمي (أُضيفا في v116/v119) — كانا يسقطان هنا لأنّ
-      //   هذه الدالّة تُعيد بناء الكائن بحقولٍ مختارة؛ فيُحفظان على الخادم ولا يصلان الواجهة فيرتدّ التحديد.
-      isEduSupervisorRole: !!(u.isEduSupervisorRole || u.is_edu_supervisor_role),
-      eduSupervisorId: u.eduSupervisorId || u.edu_supervisor_id || null,
     };
   }
 
+  // ─── v170: استبانة جالوب Q12 (نقاط نهاية مستقلّة، لا نمط st الوثائقيّ) ───
+  // التحليل يُحسب في الخادم ويُعاد مجمّعاً بلا هوية — لا تصل إجابات فرديّة للعميل.
+  function gallup(action, arg) {
+    arg = arg || {};
+    switch (action) {
+      case 'status':   return call('GET', '/gallup/status');
+      case 'scopes':   return call('GET', '/gallup/scopes');
+      case 'windows':  return call('GET', '/gallup/windows');
+      case 'analysis': {
+        const q = new URLSearchParams();
+        q.set('term', String(arg.term || 1));
+        if (arg.branch) q.set('branch', arg.branch);
+        if (arg.stage)  q.set('stage', arg.stage);
+        return call('GET', '/gallup/analysis?' + q.toString());
+      }
+      case 'save':     return call('POST', '/gallup/' + (Number(arg.term) === 2 ? 2 : 1), { answers: arg.answers || {} });
+      case 'setWindow':return call('POST', '/gallup/windows', { scopeKey: arg.scopeKey, term: arg.term, isOpen: !!arg.isOpen });
+      default: return Promise.reject(new Error('إجراء جالوب غير معروف: ' + action));
+    }
+  }
+
   // نكشف الواجهة عالمياً
-  window.andlusAPI = { auth, get, set, getShared, setShared, ...direct, mapUserToClient };
+  window.andlusAPI = { auth, get, set, getShared, setShared, gallup, ...direct, mapUserToClient };
 })();

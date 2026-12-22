@@ -331,6 +331,55 @@ function canWriteEditRequest(actor, target) {
   return false;
 }
 
+// ─────────────────────────────────────────────────────────────
+// 7) استبانة جالوب (v170): من يقيّم ومن يرى التحليل المجمّع
+// ─────────────────────────────────────────────────────────────
+// المستثنَون من التقييم = الأدوار الستّة الإدارية التي تظهر لها النتائج المجمّعة فقط.
+//   مدير المرحلة، مدير الفرع، مدير الإدارة الوظيفية، ومديرو الشؤون/الرئيس التنفيذي (exec بكل أنواعه).
+//   وكلّ من عداهم يقيّم (المعلّم، الإداريّ، الأخصائيّ، الامتداد الفنيّ، المتابع الفنيّ، الوكيل...).
+//   مدير النظام ومساعده: لا يقيّمان (يديران)، ويريان الكلّ.
+const GALLUP_VIEWER_ROLES = ['stage_mgr', 'branch_mgr', 'dept_mgr', 'exec'];
+function isGallupViewerRole(u) {
+  return !!u && GALLUP_VIEWER_ROLES.includes(u.role);
+}
+// هل هذا الموظّف مطالَبٌ بتقييم جالوب؟ (الجميع إلّا الأدوار الستّة ومدير النظام ومساعده)
+function isGallupRespondent(u) {
+  if (!u) return false;
+  if (u.role === 'admin' || u.role === 'admin_assistant') return false;
+  if (isGallupViewerRole(u)) return false;
+  return true;
+}
+// هل يحقّ لـ actor تقييم جالوب لنفسه؟ (الموظّف نفسه فقط، وهو من المطالَبين)
+function canEvalGallup(actor) {
+  return isGallupRespondent(actor);
+}
+// هل يرى actor التحليل المجمّع لنطاقٍ (فرع، مرحلة اختيارية)؟
+//   مدير النظام/مساعده: الكلّ. والأدوار الستّة: ضمن نطاقها الهرميّ فقط.
+//   نعيد استخدام canReadScope الهرميّ القائم عبر فحص فرع/مرحلة النطاق.
+function canViewGallupScope(actor, scopeBranch, scopeStage) {
+  if (!actor) return false;
+  if (isAdmin(actor) || actor.role === 'admin_assistant') return true;
+  if (!isGallupViewerRole(actor)) return false; // غير المستثنين لا يرون تحليلاً
+  switch (actor.role) {
+    case 'exec':
+      return true; // الإدارة التنفيذية ترى كل الفروع/الإدارات
+    case 'branch_mgr':
+      return !scopeBranch || branchesOf(actor).includes(scopeBranch);
+    case 'stage_mgr': {
+      // مدير المرحلة: فرعه ومرحلته فقط
+      if (scopeBranch && !branchesOf(actor).includes(scopeBranch)) return false;
+      const sts = stagesOf(actor);
+      if (sts.length && scopeStage) return sts.includes(scopeStage);
+      return true;
+    }
+    case 'dept_mgr':
+      // مدير الإدارة الوظيفية: نطاقه = إدارته (تُعامَل كفرع/نطاق في scope_key)
+      return !scopeBranch || branchesOf(actor).includes(scopeBranch) || actor.branch === scopeBranch;
+    default:
+      return false;
+  }
+}
+
 // رقم الهوية بيانات شخصية — لا يراه إلا من له نطاق إداري على الموظف
 function canSeeNationalId(actor, target) {
   if (!actor || !target) return false;
@@ -345,4 +394,6 @@ module.exports = {
   branchesOf, stagesOf, isAdmin,
   canWriteEvalParty, canReadEmployee, canWriteIdp, canWriteImpact,
   canManagePeers, canWriteEditRequest, canSeeNationalId,
+  // v170: استبانة جالوب
+  isGallupViewerRole, isGallupRespondent, canEvalGallup, canViewGallupScope,
 };

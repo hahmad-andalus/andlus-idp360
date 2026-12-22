@@ -279,3 +279,34 @@ CREATE TABLE IF NOT EXISTS idp_reminders (
   target_date TEXT,                        -- تاريخ البدء الذي أُشعِر عنه
   sent_at     TEXT DEFAULT (datetime('now'))
 );
+
+-- ─────────────────────────────────────────────────────────────
+-- 9) v170: استبانة جالوب Q12 لجودة بيئة العمل (فصلان دراسيّان)
+--    term: 1=الفصل الأول، 2=الفصل الثاني. q_index: 0..11.
+--    answer: 0=غير موافق بشدة، 1=غير موافق، 2=محايد، 3=موافق، 4=موافق بشدة، 5=لا ينطبق.
+-- ─────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS gallup_responses (
+  employee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  term        INTEGER NOT NULL CHECK(term IN (1,2)),
+  q_index     INTEGER NOT NULL CHECK(q_index >= 0 AND q_index <= 11),
+  answer      INTEGER NOT NULL CHECK(answer >= 0 AND answer <= 5),
+  PRIMARY KEY (employee_id, term, q_index)
+);
+-- قفل الإكمال — صفّ واحد لكل (موظّف، فصل): حُفظ نهائيّاً ولا يُعدّل
+CREATE TABLE IF NOT EXISTS gallup_locks (
+  employee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  term        INTEGER NOT NULL CHECK(term IN (1,2)),
+  branch      TEXT,
+  stage       TEXT,
+  saved_at    TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY (employee_id, term)
+);
+-- نوافذ الفتح/الإغلاق لكل نطاق (فرع/إدارة) ولكل فصل — يُنشَر مغلقاً
+CREATE TABLE IF NOT EXISTS gallup_windows (
+  scope_key  TEXT NOT NULL,
+  term       INTEGER NOT NULL CHECK(term IN (1,2)),
+  is_open    INTEGER DEFAULT 0,
+  open_date  TEXT,
+  close_date TEXT,
+  PRIMARY KEY (scope_key, term)
+);

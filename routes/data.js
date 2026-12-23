@@ -77,12 +77,12 @@ router.get('/license-windows', licenses.getLicenseWindows);
 router.post('/license-windows', requireRole('admin'), licenses.setLicenseWindow);
 
 // ─── v170: استبانة جالوب Q12 (جودة بيئة العمل) ───
-// المسارات الثابتة أوّلاً؛ ثمّ :term للحفظ. القراءة/التحليل مُرشَّحة بالصلاحيات داخليّاً.
-router.get('/gallup/status', gallup.getStatus);        // حالة المستخدم الحالي
-router.get('/gallup/analysis', gallup.getAnalysis);    // التحليل المجمّع (مستثنون/admin)
-router.get('/gallup/scopes', gallup.getScopes);        // خيارات التصفية ضمن نطاقه
-router.get('/gallup/windows', gallup.getWindows);       // حالة النوافذ
-router.post('/gallup/windows', requireRole('admin'), gallup.setWindow); // فتح/إغلاق — المدير فقط
-router.post('/gallup/:term', gallup.saveResponse);     // حفظ إجابة الموظّف (دفعةً واحدة)
+router.get('/gallup/status', gallup.getStatus);
+router.get('/gallup/analysis', gallup.getAnalysis);
+router.get('/gallup/summary', gallup.getSummary);   // v173: ملخّص الفروع/الإدارات
+router.get('/gallup/scopes', gallup.getScopes);
+router.get('/gallup/windows', gallup.getWindows);
+router.post('/gallup/windows', requireRole('admin'), gallup.setWindow);
+router.post('/gallup/:term', gallup.saveResponse);
 
 module.exports = router;

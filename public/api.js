@@ -348,6 +348,10 @@
     saveIdp: (empId, idp) => call('PUT', '/idps/' + empId, idp),
     // قياس الأثر
     saveImpact: (empId, rowId, data) => call('PUT', '/impact/' + empId + '/' + rowId, data),
+    // v148: جلب مرفق الرخصة المهنية عند الطلب (القائمة بلا صور). يُعيد {name,type,data} أو null.
+    getLicenseAttachment: async (empId) => (await call('GET', '/licenses/' + encodeURIComponent(empId) + '/attachment')).attachment,
+    // v150: الاستبدال الجماعيّ لبنود الخطط (مدير النظام). payload يحمل dryRun للمعاينة.
+    bulkReplaceIdp: (payload) => call('POST', '/idps/bulk-replace', payload || {}),
     // الاعتمادات وطلبات التعديل والدورات والقراءات
     setApproval: (key, approved) => call('POST', '/approvals', { key, approved }),
     setEditRequest: (b) => call('POST', '/edit-requests', b),

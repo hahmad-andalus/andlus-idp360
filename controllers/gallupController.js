@@ -14,13 +14,8 @@ const NA = 5;                     // قيمة «لا ينطبق» (خارج ال
 const WEIGHT = { 0: 0, 1: 0.25, 2: 0.5, 3: 0.75, 4: 1 };
 
 // النطاق المستخدَم في scope_key: الفرع للموظّف العاديّ، أو الإدارة لمنسوبي الإدارات.
-// نعتمد حقل branch للمستخدم كمفتاح نطاق (مثل الرخصة المهنية). الإدارات الوظيفية
-// يكون branch فيها اسم الإدارة، فينسجم المفتاح تلقائياً.
 function scopeKeyOf(u) { return u.branch || ''; }
 
-// ─────────────────────────────────────────────────────────────
-// حالة النافذة لنطاقٍ وفصل
-// ─────────────────────────────────────────────────────────────
 function windowOpen(scopeKey, term) {
   const row = db.prepare('SELECT is_open FROM gallup_windows WHERE scope_key=? AND term=?').get(scopeKey, term);
   return !!(row && row.is_open);
@@ -43,7 +38,6 @@ function getStatus(req, res) {
     const locked = !!db.prepare('SELECT 1 FROM gallup_locks WHERE employee_id=? AND term=?').get(me.id, term);
     const answers = {};
     if (locked) {
-      // نُعيد إجاباته هو فقط (ليراها للقراءة بعد القفل)
       for (const r of db.prepare('SELECT q_index, answer FROM gallup_responses WHERE employee_id=? AND term=?').all(me.id, term)) {
         answers[r.q_index] = r.answer;
       }
@@ -62,20 +56,16 @@ function saveResponse(req, res) {
   if (!me) return res.status(404).json({ error: 'المستخدم غير موجود' });
   const term = Number(req.params.term) === 2 ? 2 : 1;
 
-  // 1) يجب أن يكون من المطالَبين بالتقييم (لا المستثنين)
   if (!perm.canEvalGallup(me)) {
     return res.status(403).json({ error: 'هذا الحساب يطّلع على النتائج ولا يشارك في التقييم' });
   }
-  // 2) يجب أن تكون النافذة مفتوحةً لنطاقه ولهذا الفصل
   if (!windowOpen(scopeKeyOf(me), term)) {
     return res.status(403).json({ error: 'التقييم غير مفتوح حاليّاً لهذا الفصل' });
   }
-  // 3) لا تعديل بعد الحفظ النهائيّ
   if (db.prepare('SELECT 1 FROM gallup_locks WHERE employee_id=? AND term=?').get(me.id, term)) {
     return res.status(409).json({ error: 'سبق أن حفظت تقييمك لهذا الفصل ولا يمكن تعديله' });
   }
 
-  // 4) تحقّق: كل الـ12 مُجابة بقيمةٍ صالحة (0..5)
   const answers = (req.body && req.body.answers) || {};
   const clean = [];
   for (let q = 0; q < NUM_Q; q++) {
@@ -89,7 +79,6 @@ function saveResponse(req, res) {
   const tx = db.transaction(() => {
     const ins = db.prepare('INSERT OR REPLACE INTO gallup_responses (employee_id,term,q_index,answer) VALUES (?,?,?,?)');
     clean.forEach((v, q) => ins.run(me.id, term, q, v));
-    // قفل نهائيّ مع لقطة نطاق الموظّف وقت الحفظ (لتجميعٍ ثابت لاحقاً)
     db.prepare('INSERT OR REPLACE INTO gallup_locks (employee_id,term,branch,stage,saved_at) VALUES (?,?,?,?,datetime(\'now\'))')
       .run(me.id, term, me.branch || null, me.stage || null);
   });
@@ -100,23 +89,19 @@ function saveResponse(req, res) {
 // ─────────────────────────────────────────────────────────────
 // أدوات التحليل المجمّع (بلا هوية)
 // ─────────────────────────────────────────────────────────────
-// متوسط بندٍ واحد عبر مصفوفة إجابات (نستبعد «لا ينطبق»)
 function itemAverage(answersForItem) {
   let sum = 0, n = 0;
   for (const a of answersForItem) {
-    if (a === NA) continue;            // لا ينطبق: خارج الحساب
+    if (a === NA) continue;
     if (WEIGHT[a] === undefined) continue;
     sum += WEIGHT[a]; n++;
   }
   return n ? { pct: sum / n, n } : { pct: null, n: 0 };
 }
 
-// يبني تحليل مجموعةٍ من الموظّفين (قائمة ids) لفصلٍ معيّن
 function buildAnalysis(empIds, term, requiredCount) {
-  // نجمع كل الإجابات المقفولة لهؤلاء في هذا الفصل
   if (!empIds.length) {
-    return { respondents: 0, required: requiredCount, enough: false, items: null, overall: null,
-             counts: null };
+    return { respondents: 0, required: requiredCount, enough: false, items: null, overall: null, counts: null };
   }
   const place = empIds.map(() => '?').join(',');
   const rows = db.prepare(
@@ -126,12 +111,10 @@ function buildAnalysis(empIds, term, requiredCount) {
       WHERE r.term=? AND r.employee_id IN (${place})`
   ).all(term, ...empIds);
 
-  // عدد المستجيبين الفعليّين (من أكملوا وقُفلوا)
   const respondentSet = new Set(rows.map(r => r.employee_id));
   const respondents = respondentSet.size;
   const enough = requiredCount > 0 && respondents >= Math.ceil(requiredCount * SAMPLE_MIN_RATIO);
 
-  // توزيع الإجابات لكل بند (للعرض الجدوليّ: بشدة/موافق/محايد/غير موافق/بشدة/لا ينطبق)
   const perItem = Array.from({ length: NUM_Q }, () => []);
   const dist = Array.from({ length: NUM_Q }, () => ({ 4: 0, 3: 0, 2: 0, 1: 0, 0: 0, 5: 0 }));
   for (const r of rows) {
@@ -141,21 +124,18 @@ function buildAnalysis(empIds, term, requiredCount) {
   }
 
   if (!enough) {
-    // لا نكشف المتوسّطات دون الحدّ — فقط العدّ لإعلام المدير
     return { respondents, required: requiredCount, enough: false, items: null, overall: null, counts: dist };
   }
 
   const items = perItem.map(itemAverage);
-  // المتوسّط العام = متوسّط متوسّطات البنود التي لها قيمة (كما في النموذج المرفق)
   const valid = items.filter(it => it.pct !== null);
   const overall = valid.length ? valid.reduce((s, it) => s + it.pct, 0) / valid.length : null;
   return { respondents, required: requiredCount, enough: true, items, overall, counts: dist };
 }
 
 // ─────────────────────────────────────────────────────────────
-// 3) التحليل المجمّع لنطاق (مرحلة/فرع/إدارة/كامل) — بلا هوية
+// 3) التحليل المجمّع لنطاق — بلا هوية
 //    GET /api/gallup/analysis?term=1&branch=...&stage=...
-//    التصفية بالفرع/المرحلة اختيارية؛ الصلاحية تُفحَص هرميّاً.
 // ─────────────────────────────────────────────────────────────
 function getAnalysis(req, res) {
   const actor = perm.loadUser(req.user.id);
@@ -164,18 +144,15 @@ function getAnalysis(req, res) {
   const fBranch = req.query.branch ? String(req.query.branch) : null;
   const fStage = req.query.stage ? String(req.query.stage) : null;
 
-  // صلاحية الرؤية لهذا النطاق
   if (!perm.canViewGallupScope(actor, fBranch, fStage)) {
     return res.status(403).json({ error: 'لا تملك صلاحية الاطّلاع على هذا النطاق' });
   }
 
-  // نحدّد المطالَبين بالتقييم ضمن النطاق (مقام الـ50%)
   const all = perm.loadAllUsers();
   const inScope = all.filter(u => {
-    if (!perm.isGallupRespondent(u)) return false;        // الأدوار الستّة خارج المقام
+    if (!perm.isGallupRespondent(u)) return false;
     if (fBranch && u.branch !== fBranch) return false;
     if (fStage && u.stage !== fStage) return false;
-    // غير المدير: نحصر النطاق بما يراه هرميّاً
     if (!perm.canViewGallupScope(actor, u.branch, u.stage)) return false;
     return true;
   });
@@ -187,21 +164,23 @@ function getAnalysis(req, res) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 4) خيارات التصفية المتاحة للمستخدم (فروع/مراحل ضمن نطاقه) — لبناء القوائم
+// 4) خيارات التصفية المتاحة للمستخدم (فروع/مراحل ضمن نطاقه)
 //    GET /api/gallup/scopes
+//    v172: تُحصَر صارمةً بما يراه actor هرميّاً — مدير المرحلة يحصل على
+//          فرعه فقط ومراحله هو فقط (لا فروع/مراحل أخرى).
 // ─────────────────────────────────────────────────────────────
 function getScopes(req, res) {
   const actor = perm.loadUser(req.user.id);
   if (!actor) return res.status(404).json({ error: 'المستخدم غير موجود' });
   if (!(perm.isGallupViewerRole(actor) || actor.role === 'admin' || actor.role === 'admin_assistant')) {
-    return res.json({ branches: [], stages: {} });
+    return res.json({ branches: [], stages: {}, role: actor.role });
   }
   const all = perm.loadAllUsers();
   const branches = new Set();
   const stagesByBranch = {};
   for (const u of all) {
     if (!perm.isGallupRespondent(u)) continue;
-    if (!perm.canViewGallupScope(actor, u.branch, u.stage)) continue;
+    if (!perm.canViewGallupScope(actor, u.branch, u.stage)) continue; // الحصر الهرميّ الصارم
     if (u.branch) {
       branches.add(u.branch);
       if (u.stage) (stagesByBranch[u.branch] = stagesByBranch[u.branch] || new Set()).add(u.stage);
@@ -209,13 +188,12 @@ function getScopes(req, res) {
   }
   const stages = {};
   for (const b of Object.keys(stagesByBranch)) stages[b] = [...stagesByBranch[b]];
-  res.json({ branches: [...branches], stages });
+  // v172: نُعلم الواجهة بدور المستخدم لتضبط سلوك التصفية (مدير المرحلة: مراحله فقط، لا «كل الفروع»)
+  res.json({ branches: [...branches], stages, role: actor.role, stageScoped: actor.role === 'stage_mgr' });
 }
 
 // ─────────────────────────────────────────────────────────────
-// 5) نوافذ جالوب — القراءة (لمدير النظام لعرض الحالة) والفتح/الإغلاق (admin)
-//    GET  /api/gallup/windows
-//    POST /api/gallup/windows   body: { scopeKey, term, isOpen }
+// 5) نوافذ جالوب — القراءة والفتح/الإغلاق (admin)
 // ─────────────────────────────────────────────────────────────
 function getWindows(req, res) {
   const rows = db.prepare('SELECT scope_key, term, is_open, open_date, close_date FROM gallup_windows').all();
@@ -228,7 +206,6 @@ function getWindows(req, res) {
 }
 
 function setWindow(req, res) {
-  // المسار محميّ بـ requireRole('admin') لكن نتحقّق دفاعيّاً
   const actor = perm.loadUser(req.user.id);
   if (!actor || !perm.isAdmin(actor)) return res.status(403).json({ error: 'غير مصرّح' });
   const { scopeKey, term, isOpen } = req.body || {};

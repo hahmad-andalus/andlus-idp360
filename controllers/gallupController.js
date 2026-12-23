@@ -193,6 +193,49 @@ function getScopes(req, res) {
 }
 
 // ─────────────────────────────────────────────────────────────
+// 4ب) v173: ملخّص مجمّع لكل نطاق (فرع/إدارة) — صفٌّ لكل نطاق لكلّ فصل
+//     لكلّ نطاق: عدد/نسبة المستجيبين + متوسّط الرضا (بعد تخطّي عينة 50%).
+//     للمستثنين ومدير النظام/المساعد؛ محصورٌ بما يراه actor هرميّاً.
+//     GET /api/gallup/summary?term=1
+// ─────────────────────────────────────────────────────────────
+function getSummary(req, res) {
+  const actor = perm.loadUser(req.user.id);
+  if (!actor) return res.status(404).json({ error: 'المستخدم غير موجود' });
+  if (!(perm.isGallupViewerRole(actor) || actor.role === 'admin' || actor.role === 'admin_assistant')) {
+    return res.status(403).json({ error: 'لا تملك صلاحية الاطّلاع' });
+  }
+  const term = Number(req.query.term) === 2 ? 2 : 1;
+
+  // نجمع المطالَبين بالتقييم ضمن نطاق رؤية actor، ونصنّفهم حسب النطاق (branch/إدارة)
+  const all = perm.loadAllUsers();
+  const byScope = new Map(); // scopeKey -> { ids:[], required:0 }
+  for (const u of all) {
+    if (!perm.isGallupRespondent(u)) continue;
+    if (!perm.canViewGallupScope(actor, u.branch, u.stage)) continue;
+    const key = u.branch || '—';
+    let e = byScope.get(key);
+    if (!e) byScope.set(key, e = { ids: [], required: 0 });
+    e.ids.push(u.id); e.required++;
+  }
+
+  const rows = [];
+  for (const [scopeKey, e] of byScope) {
+    const a = buildAnalysis(e.ids, term, e.required);
+    rows.push({
+      scopeKey,
+      required: e.required,
+      respondents: a.respondents,
+      respondentPct: e.required ? Math.round((a.respondents / e.required) * 100) : 0,
+      enough: a.enough,
+      overall: a.enough ? a.overall : null,
+    });
+  }
+  // ترتيب أبجديّ عربيّ للنطاقات
+  rows.sort((x, y) => String(x.scopeKey).localeCompare(String(y.scopeKey), 'ar'));
+  res.json({ term, rows });
+}
+
+// ─────────────────────────────────────────────────────────────
 // 5) نوافذ جالوب — القراءة والفتح/الإغلاق (admin)
 // ─────────────────────────────────────────────────────────────
 function getWindows(req, res) {
@@ -224,5 +267,5 @@ function setWindow(req, res) {
 }
 
 module.exports = {
-  getStatus, saveResponse, getAnalysis, getScopes, getWindows, setWindow,
+  getStatus, saveResponse, getAnalysis, getScopes, getSummary, getWindows, setWindow,
 };

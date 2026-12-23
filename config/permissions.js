@@ -355,7 +355,7 @@ function canEvalGallup(actor) {
 }
 // هل يرى actor التحليل المجمّع لنطاقٍ (فرع، مرحلة اختيارية)؟
 //   مدير النظام/مساعده: الكلّ. والأدوار الستّة: ضمن نطاقها الهرميّ فقط.
-//   نعيد استخدام canReadScope الهرميّ القائم عبر فحص فرع/مرحلة النطاق.
+//   v172: مدير المرحلة محصورٌ بفرعه ومراحله هو — لا يرى فرعاً آخر ولا مرحلةً ليست له.
 function canViewGallupScope(actor, scopeBranch, scopeStage) {
   if (!actor) return false;
   if (isAdmin(actor) || actor.role === 'admin_assistant') return true;
@@ -366,10 +366,18 @@ function canViewGallupScope(actor, scopeBranch, scopeStage) {
     case 'branch_mgr':
       return !scopeBranch || branchesOf(actor).includes(scopeBranch);
     case 'stage_mgr': {
-      // مدير المرحلة: فرعه ومرحلته فقط
-      if (scopeBranch && !branchesOf(actor).includes(scopeBranch)) return false;
-      const sts = stagesOf(actor);
-      if (sts.length && scopeStage) return sts.includes(scopeStage);
+      // v172: مدير المرحلة — فرعه فقط، ومراحله هو فقط (لا تجميع فرعٍ كامل).
+      //   يجب أن يكون النطاق محدَّداً بفرعٍ يتبعه، ومرحلةٍ من مراحله.
+      const myBranches = branchesOf(actor);
+      const myStages = stagesOf(actor);
+      if (!scopeBranch) return false;                 // لا يرى «كل الفروع»
+      if (!myBranches.includes(scopeBranch)) return false;
+      if (myStages.length) {
+        // له مراحل محدّدة: يجب أن تكون المرحلة المطلوبة إحداها
+        if (!scopeStage) return false;                // لا يرى «كل مراحل الفرع»
+        return myStages.includes(scopeStage);
+      }
+      // لا مراحل محدّدة له (نادر): نسمح بفرعه فقط
       return true;
     }
     case 'dept_mgr':

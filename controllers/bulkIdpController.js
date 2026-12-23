@@ -38,25 +38,48 @@ function matchedEmployeeIds(filters) {
   return ids;
 }
 
-// يجمع، لمجموعة الموظفين، مَن لديه فعلاً بند من الفئة المطلوبة (المرشّحون للاستبدال).
-// يُعيد: { category, totalInScope, affected:[{id,name,branch,stage,oldName}], byBranch:{br:count} }
-function computeTargets(category, empIds) {
+// يجمع المرشّحين للاستبدال ضمن مجموعة الموظفين، بأحد وضعين:
+//   • بالفئة (match.mode==='category'): أوّل بندٍ من الفئة المطلوبة لكلّ موظف.
+//   • بالدورة القديمة (match.mode==='oldCourse'): كلّ بندٍ اسمه = الدورة القديمة
+//     (أيّ فئة). v153: وضعٌ إضافيّ لا يمسّ الوضع بالفئة.
+// يُعيد: { totalInScope, affected:[{id,name,branch,stage,oldName,rowId}], byBranch:{br:count} }
+//   (rowId: معرّف البند المطابق تحديداً — يُستخدم في التنفيذ لوضع الدورة القديمة)
+function computeTargets(match, empIds) {
   const out = { totalInScope: empIds.length, affected: [], byBranch: {} };
   if (!empIds.length) return out;
-  // نقرأ البنود من الفئة المطلوبة لهؤلاء الموظفين (أول بند لكلّ موظف يكفي للعرض)
   const qMarks = empIds.map(() => '?').join(',');
-  const rows = db.prepare(
-    `SELECT r.employee_id AS eid, r.program_name AS pname,
-            u.name AS uname, u.branch AS ubranch, u.stage AS ustage
-       FROM idp_rows r JOIN users u ON u.id = r.employee_id
-      WHERE r.cat = ? AND r.employee_id IN (${qMarks})
-      ORDER BY u.branch, u.stage, u.name, r.sort_order`
-  ).all(category, ...empIds);
-  const seen = new Set();
+  let rows;
+  if (match.mode === 'oldCourse') {
+    // كلّ بندٍ اسمه = الدورة القديمة (مطابقة تامّة بعد trim)، أيّ فئة.
+    rows = db.prepare(
+      `SELECT r.id AS rid, r.employee_id AS eid, r.program_name AS pname, r.cat AS rcat,
+              u.name AS uname, u.branch AS ubranch, u.stage AS ustage
+         FROM idp_rows r JOIN users u ON u.id = r.employee_id
+        WHERE TRIM(r.program_name) = TRIM(?) AND r.employee_id IN (${qMarks})
+        ORDER BY u.branch, u.stage, u.name, r.sort_order`
+    ).all(match.oldCourse, ...empIds);
+  } else {
+    // الوضع القائم: أوّل بندٍ من الفئة لكلّ موظف.
+    rows = db.prepare(
+      `SELECT r.id AS rid, r.employee_id AS eid, r.program_name AS pname, r.cat AS rcat,
+              u.name AS uname, u.branch AS ubranch, u.stage AS ustage
+         FROM idp_rows r JOIN users u ON u.id = r.employee_id
+        WHERE r.cat = ? AND r.employee_id IN (${qMarks})
+        ORDER BY u.branch, u.stage, u.name, r.sort_order`
+    ).all(match.category, ...empIds);
+  }
+  // في وضع الفئة: موظف واحد مرّة واحدة (أوّل بند). في وضع الدورة القديمة: كلّ بندٍ مطابق
+  //   (قد يتكرّر موظف لو تكرّرت الدورة لديه — نادر — ونستبدلها كلّها).
+  const seenEmp = new Set();
   for (const r of rows) {
-    if (seen.has(r.eid)) continue;      // موظف واحد مرّة واحدة في العرض
-    seen.add(r.eid);
-    out.affected.push({ id: r.eid, name: r.uname, branch: r.ubranch || '—', stage: r.ustage || '—', oldName: r.pname || '—' });
+    if (match.mode !== 'oldCourse') {
+      if (seenEmp.has(r.eid)) continue;
+      seenEmp.add(r.eid);
+    }
+    out.affected.push({
+      id: r.eid, name: r.uname, branch: r.ubranch || '—', stage: r.ustage || '—',
+      oldName: r.pname || '—', rowId: r.rid,
+    });
     const b = r.ubranch || '—';
     out.byBranch[b] = (out.byBranch[b] || 0) + 1;
   }
@@ -73,20 +96,34 @@ function computeTargets(category, empIds) {
 // }
 function bulkReplace(req, res) {
   const b = req.body || {};
-  const category = (b.category || '').trim();
   const course = b.course || {};
   const dryRun = b.dryRun !== false ? true : false; // الافتراضي معاينة ما لم يُصرّح بغيرها
-  // تحقّق المدخلات
-  if (!VALID_CATS.includes(category)) {
-    return res.status(400).json({ error: 'فئة جدارة غير صحيحة (المسموح: أساسية/عامة/فنية)' });
+  const filters = b.filters || {};
+
+  // v153: وضع المطابقة — بالدورة القديمة إن وُرِّد filters.oldCourse، وإلا بالفئة.
+  const oldCourse = (filters.oldCourse != null) ? String(filters.oldCourse).trim() : '';
+  const byOldCourse = oldCourse.length > 0;
+  const category = (b.category || '').trim();
+
+  let match;
+  if (byOldCourse) {
+    // الدورة القديمة وحدها تكفي (أيّ فئة). التصفية بالفرع/المرحلة تبقى اختياريّة عبر filters.
+    match = { mode: 'oldCourse', oldCourse };
+  } else {
+    if (!VALID_CATS.includes(category)) {
+      return res.status(400).json({ error: 'فئة جدارة غير صحيحة (المسموح: أساسية/عامة/فنية)' });
+    }
+    match = { mode: 'category', category };
   }
-  const empIds = matchedEmployeeIds(b.filters);
-  const targets = computeTargets(category, empIds);
+
+  const empIds = matchedEmployeeIds(filters);
+  const targets = computeTargets(match, empIds);
 
   // المعاينة: لا كتابة
   if (dryRun) {
     return res.json({
-      ok: true, dryRun: true, category,
+      ok: true, dryRun: true, mode: match.mode, category: byOldCourse ? null : category,
+      oldCourse: byOldCourse ? oldCourse : null,
       totalInScope: targets.totalInScope,
       affectedCount: targets.affected.length,
       byBranch: targets.byBranch,
@@ -107,9 +144,10 @@ function bulkReplace(req, res) {
 
   const affectedIds = targets.affected.map(a => a.id);
 
-  // داخل معاملة واحدة: لكل موظف مطابق، نحوّل أول بند من الفئة إلى الدورة الجديدة.
+  // داخل معاملة واحدة: نحوّل البند المرشّح إلى الدورة الجديدة.
   //   نُبقي id البند و sort_order كما هما (لا نحذف ونُدرج) حفاظاً على ترتيب الخطة ومرجعيّتها.
-  //   إن كان لموظف أكثر من بند في الفئة (غير متوقّع بإقرار العميل) نُحدّث الأول فقط ونترك الباقي.
+  //   • وضع الفئة: أوّل بندٍ من الفئة لكلّ موظف (كما كان).
+  //   • وضع الدورة القديمة: البند المطابق تحديداً (عبر rowId من المعاينة).
   const upd = db.prepare(
     `UPDATE idp_rows SET
         program_name = @program_name,
@@ -143,19 +181,34 @@ function bulkReplace(req, res) {
 
   let replaced = 0;
   const tx = db.transaction(() => {
-    for (const eid of affectedIds) {
-      const row = pick.get(eid, category);
-      if (!row) continue;                 // تغيّر بين المعاينة والتنفيذ — نتجاوزه بأمان
-      upd.run({ ...vals, row_id: row.id });
-      replaced++;
+    if (byOldCourse) {
+      // نستبدل البند المطابق تحديداً (rowId)، ونتحقّق أنّ اسمه لا يزال الدورة القديمة
+      //   (حمايةً من تغيّرٍ بين المعاينة والتنفيذ). قد يتكرّر الموظف لو تكرّرت الدورة.
+      const verify = db.prepare('SELECT id FROM idp_rows WHERE id = ? AND TRIM(program_name) = TRIM(?)');
+      for (const a of targets.affected) {
+        const row = verify.get(a.rowId, oldCourse);
+        if (!row) continue;               // تغيّر البند — نتجاوزه بأمان
+        upd.run({ ...vals, row_id: a.rowId });
+        replaced++;
+      }
+    } else {
+      // الوضع القائم: أوّل بندٍ من الفئة لكلّ موظف.
+      for (const eid of affectedIds) {
+        const row = pick.get(eid, category);
+        if (!row) continue;               // تغيّر بين المعاينة والتنفيذ — نتجاوزه بأمان
+        upd.run({ ...vals, row_id: row.id });
+        replaced++;
+      }
     }
     // تحديث طابع زمني لرأس خطط المتأثّرين (لا يمسّ حالة الاعتماد)
     const stamp = db.prepare(`UPDATE idps SET updated_at = datetime('now') WHERE employee_id = ?`);
-    for (const eid of affectedIds) stamp.run(eid);
+    const uniqueIds = [...new Set(affectedIds.map(String))];
+    for (const eid of uniqueIds) stamp.run(eid);
   });
   tx();
 
-  res.json({ ok: true, dryRun: false, category, replaced, byBranch: targets.byBranch });
+  res.json({ ok: true, dryRun: false, mode: match.mode, category: byOldCourse ? null : category,
+             oldCourse: byOldCourse ? oldCourse : null, replaced, byBranch: targets.byBranch });
 }
 
 module.exports = { bulkReplace };

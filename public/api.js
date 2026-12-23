@@ -385,6 +385,7 @@
         if (arg.stage)  q.set('stage', arg.stage);
         return call('GET', '/gallup/analysis?' + q.toString());
       }
+      case 'summary':  return call('GET', '/gallup/summary?term=' + String(arg.term || 1));
       case 'save':     return call('POST', '/gallup/' + (Number(arg.term) === 2 ? 2 : 1), { answers: arg.answers || {} });
       case 'setWindow':return call('POST', '/gallup/windows', { scopeKey: arg.scopeKey, term: arg.term, isOpen: !!arg.isOpen });
       default: return Promise.reject(new Error('إجراء جالوب غير معروف: ' + action));

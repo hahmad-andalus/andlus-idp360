@@ -42,7 +42,27 @@ function loadAllUsers() {
   return rows;
 }
 // تُستدعى بعد أي تعديل على المستخدمين
-function invalidateUserCache() { _cache = { at: 0, rows: null }; }
+function invalidateUserCache() { _cache = { at: 0, rows: null }; _bsCache = { at: 0, b: new Map(), s: new Map() }; }
+
+// v186: ذاكرة قصيرة لفروع/مراحل المستخدم (user_branches/user_stages).
+//   كانت branchesOf/stagesOf تُنفّذ استعلام قاعدةٍ في كلّ نداء، وتُستدعى داخل
+//   حلقةٍ على كل المستخدمين (3586) في تحليل/ملخّص جالوب لمدير الفرع/المرحلة —
+//   أي آلاف الاستعلامات المتزامنة تُجمّد الخادم للجميع. نحمّل الجدولين دفعةً
+//   واحدةً ونخزّنهما بنفس نافذة CACHE_MS.
+let _bsCache = { at: 0, b: new Map(), s: new Map() };
+function _loadBS() {
+  const now = Date.now();
+  if (_bsCache.at && now - _bsCache.at < CACHE_MS) return _bsCache;
+  const b = new Map(), s = new Map();
+  for (const r of db.prepare('SELECT user_id, branch FROM user_branches').all()) {
+    (b.get(r.user_id) || b.set(r.user_id, []).get(r.user_id)).push(r.branch);
+  }
+  for (const r of db.prepare('SELECT user_id, stage FROM user_stages').all()) {
+    (s.get(r.user_id) || s.set(r.user_id, []).get(r.user_id)).push(r.stage);
+  }
+  _bsCache = { at: now, b, s };
+  return _bsCache;
+}
 
 // ─────────────────────────────────────────────────────────────
 // نموذج التقييم لكل دور (منقول من الواجهة)
@@ -126,11 +146,11 @@ function isPeerOf(actorId, targetId) {
 
 // كل فروع/مراحل المستخدم (المفرد + المتعدد)
 function branchesOf(u) {
-  const multi = db.prepare('SELECT branch FROM user_branches WHERE user_id = ?').all(u.id).map(r => r.branch);
+  const multi = _loadBS().b.get(u.id) || [];
   return [...new Set([...multi, ...(u.branch ? [u.branch] : [])])];
 }
 function stagesOf(u) {
-  const multi = db.prepare('SELECT stage FROM user_stages WHERE user_id = ?').all(u.id).map(r => r.stage);
+  const multi = _loadBS().s.get(u.id) || [];
   return [...new Set([...multi, ...(u.stage ? [u.stage] : [])])];
 }
 

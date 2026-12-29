@@ -18,6 +18,8 @@ router.use(requireAuth);
 // ملاحظة ترتيب: المسارات الثابتة قبل :employeeId وإلا التقطها كمعرّف موظف
 router.get('/evals/locks', evals.getLocks);
 router.get('/evals', evals.listAllEvals);          // الجميع في طلب واحد
+// v169: جلب ملفّ شاهد تقييمٍ واحد عند الطلب (مسارٌ أكثر تحديداً قبل :employeeId المجرّد)
+router.get('/evals/:employeeId/witness-file', evals.getWitnessFile);
 router.get('/evals/:employeeId', evals.getEmployeeEval);
 router.post('/evals/:employeeId', evals.saveEval);
 router.post('/evals/:employeeId/lock', evals.lockEval);

@@ -354,6 +354,8 @@
     saveImpact: (empId, rowId, data) => call('PUT', '/impact/' + empId + '/' + rowId, data),
     // v148: جلب مرفق الرخصة المهنية عند الطلب (القائمة بلا صور). يُعيد {name,type,data} أو null.
     getLicenseAttachment: async (empId) => (await call('GET', '/licenses/' + encodeURIComponent(empId) + '/attachment')).attachment,
+    // v169: جلب ملفّ شاهد تقييمٍ واحد عند الطلب (لا يُحمَّل في الدفعة). يُعيد {name,type,data} أو null.
+    getEvalWitnessFile: async (empId, party, key) => (await call('GET', '/evals/' + encodeURIComponent(empId) + '/witness-file?party=' + encodeURIComponent(party) + '&key=' + encodeURIComponent(key))).file,
     // v150: الاستبدال الجماعيّ لبنود الخطط (مدير النظام). payload يحمل dryRun للمعاينة.
     bulkReplaceIdp: (payload) => call('POST', '/idps/bulk-replace', payload || {}),
     // الاعتمادات وطلبات التعديل والدورات والقراءات

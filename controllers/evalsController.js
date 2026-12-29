@@ -50,8 +50,15 @@ function listAllEvals(req, res) {
     list.push(r);
   }
 
-  // v168: نُحمّل كل شواهد التقييم دفعةً واحدة ونُجمّعها حسب الموظف (لا N+1)
-  const wAll = db.prepare('SELECT employee_id, party, comp_key, witness_text, file_name, file_type, file_data FROM eval_witnesses').all();
+  // v169: نُحمّل الشواهد دفعةً واحدة لكن *بلا* file_data (قد يكون ميجابايتات base64) —
+  //   كان جلبه هنا في كلّ فتحةٍ للمنصّة يُبطئ الإقلاع للجميع ويحجب الخادم المتزامن.
+  //   نُعيد النصّ + علامة وجود الملفّ (has_file) + اسمه/نوعه الخفيفين فقط؛ وتُجلب بيانات
+  //   الملفّ عند الطلب من المسار المفرد getEmployeeEval (نمط مرفقات الرخصة v148).
+  const wAll = db.prepare(
+    `SELECT employee_id, party, comp_key, witness_text, file_name, file_type,
+            (file_data IS NOT NULL AND file_data <> '') AS has_file
+       FROM eval_witnesses`
+  ).all();
   const wByEmp = new Map();
   for (const w of wAll) {
     let list = wByEmp.get(w.employee_id);
@@ -65,7 +72,7 @@ function listAllEvals(req, res) {
     // غير المخوّل يحصل على هيكل فارغ لا على 403 — لنفس سبب المسار المفرد:
     // رفض موظف واحد كان سيُسقط تحميل الشاشة كاملاً.
     evals[u.id] = perm.canReadEmployee(actor, u)
-      ? buildEvalPayload(byEmp.get(u.id) || [], canSeeDetail, wByEmp.get(u.id) || [])
+      ? buildEvalPayload(byEmp.get(u.id) || [], canSeeDetail, wByEmp.get(u.id) || [], true)
       : EMPTY_EVAL();
   }
   res.json({ evals });
@@ -75,7 +82,8 @@ const canSeeRaterDetail = (role) => ['stage_mgr', 'branch_mgr', 'admin'].include
 
 // يبني ردّ التقييم من صفوف درجات موظف واحد (مصدر واحد للمنطق يشترك فيه المساران)
 // witnessRows (اختياري): صفوف eval_witnesses لهذا الموظف — تُرفَق تحت __witnesses/__witnessFiles
-function buildEvalPayload(rows, canSeeDetail, witnessRows) {
+// lite (v169): في التحميل الجماعيّ لا نُرسل بيانات الملفّ (base64) بل علامة hasFile فقط.
+function buildEvalPayload(rows, canSeeDetail, witnessRows, lite) {
   const ANON = ['peer', 'subordinate', 'beneficiary'];
   const build = (roundRows) => {
     const result = { self:{}, peer:{}, supervisor:{}, stage_mgr:{}, subordinate:{}, beneficiary:{} };
@@ -110,11 +118,15 @@ function buildEvalPayload(rows, canSeeDetail, witnessRows) {
         if (!result[party].__witnesses) result[party].__witnesses = {};
         result[party].__witnesses[w.comp_key] = w.witness_text;
       }
-      if (w.file_data) {
+      // في الوضع lite (الجماعيّ): نُرسل علامة وجود الملفّ فقط (has_file) بلا بيانات،
+      //   فتعرض الواجهة زرّ «فتح الملف» وتجلب البيانات عند الطلب. وإلا (المفرد) نُرسل البيانات.
+      const hasFileLite = lite && w.has_file;
+      const hasFileFull = !lite && w.file_data;
+      if (hasFileLite || hasFileFull) {
         if (!result[party].__witnessFiles) result[party].__witnessFiles = {};
-        result[party].__witnessFiles[w.comp_key] = {
-          name: w.file_name || '', type: w.file_type || '', data: w.file_data,
-        };
+        result[party].__witnessFiles[w.comp_key] = lite
+          ? { name: w.file_name || '', type: w.file_type || '', hasFile: true }
+          : { name: w.file_name || '', type: w.file_type || '', data: w.file_data };
       }
     }
   }
@@ -231,6 +243,26 @@ function saveEval(req, res) {
   res.json({ ok: true });
 }
 
+// ─── v169: جلب ملفّ شاهد تقييمٍ واحد عند الطلب (لا يُحمَّل في الدفعة) ───
+// GET /api/evals/:employeeId/witness-file?party=&key=
+//   يُعيد { file: {name,type,data} | null }. مثل مرفق الرخصة: يُنقل عند الضغط فقط.
+function getWitnessFile(req, res) {
+  const empId = req.params.employeeId;
+  const party = String(req.query.party || '');
+  const key = String(req.query.key || '');
+  const actor = perm.loadUser(req.user.id);
+  const target = perm.loadUser(empId);
+  if (!target) return res.status(404).json({ error: 'المستخدم غير موجود' });
+  if (!perm.canReadEmployee(actor, target)) {
+    return res.status(403).json({ error: 'لا تملك صلاحية الاطّلاع على هذا الشاهد' });
+  }
+  const r = db.prepare(
+    'SELECT file_name, file_type, file_data FROM eval_witnesses WHERE employee_id=? AND party=? AND comp_key=?'
+  ).get(empId, party, key);
+  const file = (r && r.file_data) ? { name: r.file_name || '', type: r.file_type || '', data: r.file_data } : null;
+  res.json({ file });
+}
+
 // ─── قفل التقييم (حفظ نهائي = "تم") ───
 // POST /api/evals/:employeeId/lock  body:{ party, raterId? }
 function lockEval(req, res) {
@@ -260,4 +292,4 @@ function getLocks(req, res) {
   res.json({ locks });
 }
 
-module.exports = { getEmployeeEval, listAllEvals, saveEval, lockEval, getLocks };
+module.exports = { getEmployeeEval, listAllEvals, saveEval, lockEval, getLocks, getWitnessFile };

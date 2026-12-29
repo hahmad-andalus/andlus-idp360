@@ -206,31 +206,68 @@ function getSummary(req, res) {
   }
   const term = Number(req.query.term) === 2 ? 2 : 1;
 
-  // نجمع المطالَبين بالتقييم ضمن نطاق رؤية actor، ونصنّفهم حسب النطاق (branch/إدارة)
+  // v169: تحسين الأداء — نحسب الملخّص بمرورٍ واحد بلا استعلامٍ لكلّ نطاق.
+  //   1) خريطة موظّف→نطاق، وعدد المطالَبين لكل نطاق (المقام).
+  //   2) استعلامان فقط (الإجابات المقفولة + لا شيء آخر)، ثمّ تجميعٌ في الذاكرة.
   const all = perm.loadAllUsers();
-  const byScope = new Map(); // scopeKey -> { ids:[], required:0 }
+  const empScope = new Map(); // empId -> scopeKey (للمطالَبين ضمن رؤية actor فقط)
+  const required = new Map(); // scopeKey -> عدد المطالَبين
   for (const u of all) {
     if (!perm.isGallupRespondent(u)) continue;
     if (!perm.canViewGallupScope(actor, u.branch, u.stage)) continue;
     const key = u.branch || '—';
-    let e = byScope.get(key);
-    if (!e) byScope.set(key, e = { ids: [], required: 0 });
-    e.ids.push(u.id); e.required++;
+    empScope.set(u.id, key);
+    required.set(key, (required.get(key) || 0) + 1);
+  }
+  if (!required.size) return res.json({ term, rows: [] });
+
+  // استعلامٌ واحد: كل الإجابات المقفولة لهذا الفصل (join locks). نرشّح بالموظّفين ضمن النطاق في الذاكرة.
+  const resp = db.prepare(
+    `SELECT r.employee_id AS eid, r.q_index AS q, r.answer AS a
+       FROM gallup_responses r
+       JOIN gallup_locks l ON l.employee_id=r.employee_id AND l.term=r.term
+      WHERE r.term=?`
+  ).all(term);
+
+  // لكل نطاق: مجموعة المستجيبين + مجموع أوزان كل بند وعدده (لحساب المتوسّط العام)
+  const agg = new Map(); // scopeKey -> { resp:Set, itemSum:[12], itemN:[12] }
+  const ensure = (k) => {
+    let e = agg.get(k);
+    if (!e) agg.set(k, e = { resp: new Set(), itemSum: new Array(NUM_Q).fill(0), itemN: new Array(NUM_Q).fill(0) });
+    return e;
+  };
+  for (const r of resp) {
+    const key = empScope.get(r.eid);
+    if (!key) continue;                 // موظّف خارج نطاق رؤية actor
+    const e = ensure(key);
+    e.resp.add(r.eid);
+    if (r.q < 0 || r.q >= NUM_Q) continue;
+    if (r.a === NA) continue;           // «لا ينطبق» خارج الحساب
+    const w = WEIGHT[r.a];
+    if (w === undefined) continue;
+    e.itemSum[r.q] += w; e.itemN[r.q] += 1;
   }
 
   const rows = [];
-  for (const [scopeKey, e] of byScope) {
-    const a = buildAnalysis(e.ids, term, e.required);
+  for (const [scopeKey, reqN] of required) {
+    const e = agg.get(scopeKey);
+    const respondents = e ? e.resp.size : 0;
+    const enough = reqN > 0 && respondents >= Math.ceil(reqN * SAMPLE_MIN_RATIO);
+    let overall = null;
+    if (enough && e) {
+      // متوسّط البنود التي لها إجابات (متوسّط المتوسّطات)
+      let s = 0, c = 0;
+      for (let q = 0; q < NUM_Q; q++) {
+        if (e.itemN[q] > 0) { s += e.itemSum[q] / e.itemN[q]; c++; }
+      }
+      overall = c ? s / c : null;
+    }
     rows.push({
-      scopeKey,
-      required: e.required,
-      respondents: a.respondents,
-      respondentPct: e.required ? Math.round((a.respondents / e.required) * 100) : 0,
-      enough: a.enough,
-      overall: a.enough ? a.overall : null,
+      scopeKey, required: reqN, respondents,
+      respondentPct: reqN ? Math.round((respondents / reqN) * 100) : 0,
+      enough, overall,
     });
   }
-  // ترتيب أبجديّ عربيّ للنطاقات
   rows.sort((x, y) => String(x.scopeKey).localeCompare(String(y.scopeKey), 'ar'));
   res.json({ term, rows });
 }

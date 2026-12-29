@@ -38,10 +38,17 @@ function getEmployeeEval(req, res) {
 // الواجهة كانت تُصدر طلباً لكل موظف (طلب + عدد الموظفين)، فصار التحميل الواحد
 // يستهلك مئات الطلبات ويصطدم بحدّ المعدّل. هنا استعلام واحد للدرجات كلها ثم
 // تجميعها في الذاكرة. المخرجات مطابقة تماماً لمخرجات المسار المفرد لكل موظف.
-function listAllEvals(req, res) {
-  const actor = perm.loadUser(req.user.id);
-  const canSeeDetail = canSeeRaterDetail(req.user.role);
-
+// v187: ذاكرة قصيرة للبيانات الخام المجمّعة (byEmp/wByEmp) — مستقلّة عن المستخدم.
+//   كان كلّ تحميلٍ للداشبورد يمسح 500 ألف صفّ درجات + كلّ الشواهد من جديد ويحجب
+//   الخادم المتزامن. عند دخول عدّة مستخدمين معاً، كلٌّ يكرّر المسح فيتجمّد الجميع.
+//   نُجمّع مرّةً كلّ ثوانٍ قليلة ونُعيد الاستخدام؛ المرشّح (canReadEmployee) يبقى
+//   لكلّ طلبٍ على حدة فلا تتسرّب الرؤية. يُبطَل عند أي حفظ درجات/شواهد.
+let _rawCache = { at: 0, byEmp: null, wByEmp: null };
+const RAW_CACHE_MS = 8000;
+function invalidateEvalsCache() { _rawCache = { at: 0, byEmp: null, wByEmp: null }; }
+function _loadRawEvals() {
+  const now = Date.now();
+  if (_rawCache.byEmp && now - _rawCache.at < RAW_CACHE_MS) return _rawCache;
   const rows = db.prepare('SELECT employee_id, party, rater_id, round, comp_key, item_index, score FROM eval_scores').all();
   const byEmp = new Map();
   for (const r of rows) {
@@ -49,11 +56,8 @@ function listAllEvals(req, res) {
     if (!list) byEmp.set(r.employee_id, list = []);
     list.push(r);
   }
-
-  // v169: نُحمّل الشواهد دفعةً واحدة لكن *بلا* file_data (قد يكون ميجابايتات base64) —
-  //   كان جلبه هنا في كلّ فتحةٍ للمنصّة يُبطئ الإقلاع للجميع ويحجب الخادم المتزامن.
-  //   نُعيد النصّ + علامة وجود الملفّ (has_file) + اسمه/نوعه الخفيفين فقط؛ وتُجلب بيانات
-  //   الملفّ عند الطلب من المسار المفرد getEmployeeEval (نمط مرفقات الرخصة v148).
+  // v169: الشواهد *بلا* file_data (قد يكون ميجابايتات base64)؛ علامة has_file فقط،
+  //   وتُجلب بيانات الملفّ عند الطلب من المسار المفرد (نمط مرفقات الرخصة v148).
   const wAll = db.prepare(
     `SELECT employee_id, party, comp_key, witness_text, file_name, file_type,
             (file_data IS NOT NULL AND file_data <> '') AS has_file
@@ -65,6 +69,15 @@ function listAllEvals(req, res) {
     if (!list) wByEmp.set(w.employee_id, list = []);
     list.push(w);
   }
+  _rawCache = { at: now, byEmp, wByEmp };
+  return _rawCache;
+}
+
+function listAllEvals(req, res) {
+  const actor = perm.loadUser(req.user.id);
+  const canSeeDetail = canSeeRaterDetail(req.user.role);
+
+  const { byEmp, wByEmp } = _loadRawEvals();
 
   const evals = {};
   for (const u of perm.loadAllUsers()) {
@@ -240,6 +253,7 @@ function saveEval(req, res) {
     }
   });
   tx();
+  invalidateEvalsCache();   // v187: حفظٌ جديد → أبطِل الذاكرة الخام ليظهر فوراً
   res.json({ ok: true });
 }
 
@@ -292,4 +306,4 @@ function getLocks(req, res) {
   res.json({ locks });
 }
 
-module.exports = { getEmployeeEval, listAllEvals, saveEval, lockEval, getLocks, getWitnessFile };
+module.exports = { getEmployeeEval, listAllEvals, saveEval, lockEval, getLocks, getWitnessFile, invalidateEvalsCache };

@@ -42,25 +42,29 @@ function loadAllUsers() {
   return rows;
 }
 // تُستدعى بعد أي تعديل على المستخدمين
-function invalidateUserCache() { _cache = { at: 0, rows: null }; _bsCache = { at: 0, b: new Map(), s: new Map() }; }
+function invalidateUserCache() { _cache = { at: 0, rows: null }; _bsCache = { at: 0, b: new Map(), s: new Map(), peers: new Set() }; }
 
-// v186: ذاكرة قصيرة لفروع/مراحل المستخدم (user_branches/user_stages).
-//   كانت branchesOf/stagesOf تُنفّذ استعلام قاعدةٍ في كلّ نداء، وتُستدعى داخل
-//   حلقةٍ على كل المستخدمين (3586) في تحليل/ملخّص جالوب لمدير الفرع/المرحلة —
-//   أي آلاف الاستعلامات المتزامنة تُجمّد الخادم للجميع. نحمّل الجدولين دفعةً
-//   واحدةً ونخزّنهما بنفس نافذة CACHE_MS.
-let _bsCache = { at: 0, b: new Map(), s: new Map() };
+// v186/v187: ذاكرة قصيرة لجداولٍ تُستعلَم صفّاً صفّاً داخل حلقاتٍ على كل المستخدمين:
+//   • user_branches/user_stages (branchesOf/stagesOf) — تحليل/ملخّص جالوب.
+//   • peer_assignments (isPeerOf) — canReadEmployee داخل listAllEvals على 3586 موظّفاً.
+//   كان كلٌّ منها استعلام قاعدةٍ لكلّ موظّف = آلاف الاستعلامات المتزامنة تُجمّد
+//   الخادم أحاديّ الخيط للجميع (502 على /api/evals). نحمّلها دفعةً واحدةً ونخزّنها
+//   بنفس نافذة CACHE_MS. peers مجموعةٌ بمفتاح «target|actor».
+let _bsCache = { at: 0, b: new Map(), s: new Map(), peers: new Set() };
 function _loadBS() {
   const now = Date.now();
   if (_bsCache.at && now - _bsCache.at < CACHE_MS) return _bsCache;
-  const b = new Map(), s = new Map();
+  const b = new Map(), s = new Map(), peers = new Set();
   for (const r of db.prepare('SELECT user_id, branch FROM user_branches').all()) {
     (b.get(r.user_id) || b.set(r.user_id, []).get(r.user_id)).push(r.branch);
   }
   for (const r of db.prepare('SELECT user_id, stage FROM user_stages').all()) {
     (s.get(r.user_id) || s.set(r.user_id, []).get(r.user_id)).push(r.stage);
   }
-  _bsCache = { at: now, b, s };
+  for (const r of db.prepare('SELECT employee_id, peer_id FROM peer_assignments').all()) {
+    peers.add(r.employee_id + '|' + r.peer_id);
+  }
+  _bsCache = { at: now, b, s, peers };
   return _bsCache;
 }
 
@@ -141,7 +145,8 @@ function isPlanApproverOf(actor, target) {
 // ─────────────────────────────────────────────────────────────
 // هل actor زميل مُقيّم لـ target؟ (peer_assignments: من يقيّم employee_id)
 function isPeerOf(actorId, targetId) {
-  return !!db.prepare('SELECT 1 FROM peer_assignments WHERE employee_id = ? AND peer_id = ?').get(targetId, actorId);
+  // v187: من الذاكرة المجمّعة بدل استعلامٍ لكلّ موظّف (المفتاح: target|actor كترتيب العمود)
+  return _loadBS().peers.has(targetId + '|' + actorId);
 }
 
 // كل فروع/مراحل المستخدم (المفرد + المتعدد)

@@ -77,33 +77,66 @@ function _loadRawEvals() {
 //   كان كلّ طلبٍ يُعيد بناء حمولة 3586 موظّفاً ويُسلسل ~4.5م.ب على الخيط الواحد
 //   (تحميلٌ أوّليّ + إعادات رسم + عدّة ألسنة لنفس المستخدم) → حجبٌ متكرّر للجميع.
 //   نُسلسل مرّةً لكلّ actor ونُعيد النصّ الجاهز ما دامت الخام لم تتغيّر.
+// v189: يبني byEmp/wByEmp لمجموعةٍ محدّدةٍ من الموظّفين فقط — مسحٌ مفهرسٌ (idx_eval_emp)
+//   بدل مسح جدول الدرجات كاملاً (540 ألف صفّ ≈ 525ms يحجب الخيط). لنطاق فرع (120 موظّفاً)
+//   يهبط إلى ~12ms، ولموظّفٍ عاديّ (نفسه فقط) إلى ~0.4ms.
+function _loadScopedEvals(empIds) {
+  const byEmp = new Map(), wByEmp = new Map();
+  if (!empIds.length) return { byEmp, wByEmp };
+  const CH = 800; // نقطّع IN لتفادي حدّ المتغيّرات في SQLite
+  for (let i = 0; i < empIds.length; i += CH) {
+    const slice = empIds.slice(i, i + CH);
+    const place = slice.map(() => '?').join(',');
+    for (const r of db.prepare(
+      `SELECT employee_id, party, rater_id, round, comp_key, item_index, score
+         FROM eval_scores WHERE employee_id IN (${place})`).all(...slice)) {
+      let l = byEmp.get(r.employee_id); if (!l) byEmp.set(r.employee_id, l = []); l.push(r);
+    }
+    for (const w of db.prepare(
+      `SELECT employee_id, party, comp_key, witness_text, file_name, file_type,
+              (file_data IS NOT NULL AND file_data <> '') AS has_file
+         FROM eval_witnesses WHERE employee_id IN (${place})`).all(...slice)) {
+      let l = wByEmp.get(w.employee_id); if (!l) wByEmp.set(w.employee_id, l = []); l.push(w);
+    }
+  }
+  return { byEmp, wByEmp };
+}
+
 const _outCache = new Map(); // actorId -> { rawAt, json }
 function listAllEvals(req, res) {
   const actor = perm.loadUser(req.user.id);
   const canSeeDetail = canSeeRaterDetail(req.user.role);
+  const isAdminActor = !!actor && (actor.role === 'admin' || actor.role === 'admin_assistant');
 
-  const raw = _loadRawEvals();
-  const cached = _outCache.get(req.user.id);
-  if (cached && cached.rawAt === raw.at) {
-    res.set('Content-Type', 'application/json; charset=utf-8');
-    return res.send(cached.json);           // نصٌّ مُسلسلٌ جاهز — بلا إعادة بناء ولا سلسلة
+  // المدير/مساعده يرى الجميع: نستخدم الذاكرة الخام المشتركة (مسحٌ كاملٌ مرّتين/دقيقة).
+  //   غيرهم يرى نطاقاً محدوداً: مسحٌ مفهرسٌ رخيصٌ لموظّفيه فقط — بلا حجبٍ للخادم.
+  const raw = isAdminActor ? _loadRawEvals() : null;
+  if (isAdminActor) {
+    const cached = _outCache.get(req.user.id);
+    if (cached && cached.rawAt === raw.at) {
+      res.set('Content-Type', 'application/json; charset=utf-8');
+      return res.send(cached.json);         // نصٌّ مُسلسلٌ جاهز — بلا إعادة بناء ولا سلسلة
+    }
   }
 
-  const { byEmp, wByEmp } = raw;
-  const evals = {};
+  // من يحقّ لـ actor قراءته (الواجهة تُعامل الغائب كفارغ: evals[id] || {eval:_emptyEval()})
+  const readable = [];
   for (const u of perm.loadAllUsers()) {
     if (u.role === 'admin') continue;                 // مدير النظام لا يُقيَّم
-    // v188: نُدرج فقط من يحقّ لـ actor قراءته. الواجهة تُعامل أيّ موظّفٍ غائبٍ عن
-    //   الردّ كهيكلٍ فارغ تماماً (api.js: evals[id] || {eval:_emptyEval()})، فإسقاط
-    //   غير المقروء يطابق «الفارغ» سلوكاً، ويُقلّص حمولة الموظّف العاديّ من ~560ك.ب
-    //   (3600 هيكلٍ فارغ) إلى ما يراه فقط — فيهبط زمن البناء/السلسلة الحاجب جذريّاً.
     if (!perm.canReadEmployee(actor, u)) continue;
-    evals[u.id] = buildEvalPayload(byEmp.get(u.id) || [], canSeeDetail, wByEmp.get(u.id) || [], true);
+    readable.push(u.id);
+  }
+
+  const { byEmp, wByEmp } = isAdminActor ? raw : _loadScopedEvals(readable);
+  const evals = {};
+  for (const id of readable) {
+    evals[id] = buildEvalPayload(byEmp.get(id) || [], canSeeDetail, wByEmp.get(id) || [], true);
   }
   const json = JSON.stringify({ evals });
-  // نحدّ حجم الذاكرة: نحتفظ بآخر ~200 actor فقط
-  if (_outCache.size > 200) _outCache.clear();
-  _outCache.set(req.user.id, { rawAt: raw.at, json });
+  if (isAdminActor) {
+    if (_outCache.size > 200) _outCache.clear();
+    _outCache.set(req.user.id, { rawAt: raw.at, json });
+  }
   res.set('Content-Type', 'application/json; charset=utf-8');
   res.send(json);
 }

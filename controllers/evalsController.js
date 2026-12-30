@@ -93,11 +93,12 @@ function listAllEvals(req, res) {
   const evals = {};
   for (const u of perm.loadAllUsers()) {
     if (u.role === 'admin') continue;                 // مدير النظام لا يُقيَّم
-    // غير المخوّل يحصل على هيكل فارغ لا على 403 — لنفس سبب المسار المفرد:
-    // رفض موظف واحد كان سيُسقط تحميل الشاشة كاملاً.
-    evals[u.id] = perm.canReadEmployee(actor, u)
-      ? buildEvalPayload(byEmp.get(u.id) || [], canSeeDetail, wByEmp.get(u.id) || [], true)
-      : EMPTY_EVAL();
+    // v188: نُدرج فقط من يحقّ لـ actor قراءته. الواجهة تُعامل أيّ موظّفٍ غائبٍ عن
+    //   الردّ كهيكلٍ فارغ تماماً (api.js: evals[id] || {eval:_emptyEval()})، فإسقاط
+    //   غير المقروء يطابق «الفارغ» سلوكاً، ويُقلّص حمولة الموظّف العاديّ من ~560ك.ب
+    //   (3600 هيكلٍ فارغ) إلى ما يراه فقط — فيهبط زمن البناء/السلسلة الحاجب جذريّاً.
+    if (!perm.canReadEmployee(actor, u)) continue;
+    evals[u.id] = buildEvalPayload(byEmp.get(u.id) || [], canSeeDetail, wByEmp.get(u.id) || [], true);
   }
   const json = JSON.stringify({ evals });
   // نحدّ حجم الذاكرة: نحتفظ بآخر ~200 actor فقط

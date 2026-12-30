@@ -44,8 +44,8 @@ function getEmployeeEval(req, res) {
 //   نُجمّع مرّةً كلّ ثوانٍ قليلة ونُعيد الاستخدام؛ المرشّح (canReadEmployee) يبقى
 //   لكلّ طلبٍ على حدة فلا تتسرّب الرؤية. يُبطَل عند أي حفظ درجات/شواهد.
 let _rawCache = { at: 0, byEmp: null, wByEmp: null };
-const RAW_CACHE_MS = 8000;
-function invalidateEvalsCache() { _rawCache = { at: 0, byEmp: null, wByEmp: null }; }
+const RAW_CACHE_MS = 30000;   // v188: 30ث — يحدّ مسح 500 ألف صفّ إلى مرّتين/دقيقة مهما كثر المستخدمون
+function invalidateEvalsCache() { _rawCache = { at: 0, byEmp: null, wByEmp: null }; if (_outCache) _outCache.clear(); }
 function _loadRawEvals() {
   const now = Date.now();
   if (_rawCache.byEmp && now - _rawCache.at < RAW_CACHE_MS) return _rawCache;
@@ -73,12 +73,23 @@ function _loadRawEvals() {
   return _rawCache;
 }
 
+// v188: ذاكرة للمخرجات المبنيّة والمسلسلة لكلّ actor، مرتبطةٌ بختم الذاكرة الخام.
+//   كان كلّ طلبٍ يُعيد بناء حمولة 3586 موظّفاً ويُسلسل ~4.5م.ب على الخيط الواحد
+//   (تحميلٌ أوّليّ + إعادات رسم + عدّة ألسنة لنفس المستخدم) → حجبٌ متكرّر للجميع.
+//   نُسلسل مرّةً لكلّ actor ونُعيد النصّ الجاهز ما دامت الخام لم تتغيّر.
+const _outCache = new Map(); // actorId -> { rawAt, json }
 function listAllEvals(req, res) {
   const actor = perm.loadUser(req.user.id);
   const canSeeDetail = canSeeRaterDetail(req.user.role);
 
-  const { byEmp, wByEmp } = _loadRawEvals();
+  const raw = _loadRawEvals();
+  const cached = _outCache.get(req.user.id);
+  if (cached && cached.rawAt === raw.at) {
+    res.set('Content-Type', 'application/json; charset=utf-8');
+    return res.send(cached.json);           // نصٌّ مُسلسلٌ جاهز — بلا إعادة بناء ولا سلسلة
+  }
 
+  const { byEmp, wByEmp } = raw;
   const evals = {};
   for (const u of perm.loadAllUsers()) {
     if (u.role === 'admin') continue;                 // مدير النظام لا يُقيَّم
@@ -88,7 +99,12 @@ function listAllEvals(req, res) {
       ? buildEvalPayload(byEmp.get(u.id) || [], canSeeDetail, wByEmp.get(u.id) || [], true)
       : EMPTY_EVAL();
   }
-  res.json({ evals });
+  const json = JSON.stringify({ evals });
+  // نحدّ حجم الذاكرة: نحتفظ بآخر ~200 actor فقط
+  if (_outCache.size > 200) _outCache.clear();
+  _outCache.set(req.user.id, { rawAt: raw.at, json });
+  res.set('Content-Type', 'application/json; charset=utf-8');
+  res.send(json);
 }
 
 const canSeeRaterDetail = (role) => ['stage_mgr', 'branch_mgr', 'admin'].includes(role);
@@ -253,7 +269,10 @@ function saveEval(req, res) {
     }
   });
   tx();
-  invalidateEvalsCache();   // v187: حفظٌ جديد → أبطِل الذاكرة الخام ليظهر فوراً
+  // v188: لا نُبطل الذاكرة الخام هنا. تحت ضغط الاجتماع كان كلّ حفظٍ يُبطلها
+  //   فيُعيد الطلب التالي مسح 500 ألف صفّ (4.5م.ب) ويحجب الخادم للجميع (تذبذب/تجميد).
+  //   التحميل الجماعيّ /api/evals يتحمّل تأخّراً ≤ RAW_CACHE_MS، وبطاقة الموظّف المفتوحة
+  //   تُحدَّث فوراً عبر المسار المفرد getEmployeeEval (بلا ذاكرة). فنترك TTL ينتهي طبيعيّاً.
   res.json({ ok: true });
 }
 

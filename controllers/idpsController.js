@@ -24,20 +24,36 @@ function getIdp(req, res) {
 }
 
 // GET /api/idps  — كل الخطط (للتقارير الإدارية) — مقصورة على نطاق القارئ
+// v189: كان يمسح جدولَي idps/idp_rows كاملين في كلّ فتحةٍ للداشبورد ثمّ يُرشّح في الذاكرة —
+//   مسحٌ كاملٌ يحجب الخادم المتزامن للجميع. الآن نمسح موظّفي القارئ فقط عبر الفهرس
+//   (idx_idprows_emp)، فيهبط حمل الموظّف العاديّ/مدير الفرع جذريّاً. المدير وحده يرى الكلّ.
 function listIdps(req, res) {
   const actor = perm.loadUser(req.user.id);
-  const visible = new Set(
-    perm.loadAllUsers().filter(u => perm.canReadEmployee(actor, u)).map(u => u.id)
-  );
+  const isAdminActor = !!actor && (actor.role === 'admin' || actor.role === 'admin_assistant');
 
-  const heads = db.prepare('SELECT * FROM idps').all().filter(h => visible.has(h.employee_id));
-  const allRows = db.prepare('SELECT * FROM idp_rows ORDER BY sort_order').all().filter(r => visible.has(r.employee_id));
+  const visibleIds = [];
+  for (const u of perm.loadAllUsers()) {
+    if (perm.canReadEmployee(actor, u)) visibleIds.push(u.id);
+  }
+
   const byEmp = {};
-  heads.forEach(h => { byEmp[h.employee_id] = { ...h, plan: [] }; });
-  allRows.forEach(r => {
-    if (!byEmp[r.employee_id]) byEmp[r.employee_id] = { employee_id: r.employee_id, plan: [] };
-    byEmp[r.employee_id].plan.push(mapRow(r));
-  });
+  const absorbHead = (h) => { byEmp[h.employee_id] = { ...byEmp[h.employee_id], ...h, plan: (byEmp[h.employee_id] && byEmp[h.employee_id].plan) || [] }; };
+  const absorbRow = (r) => { (byEmp[r.employee_id] || (byEmp[r.employee_id] = { employee_id: r.employee_id, plan: [] })).plan.push(mapRow(r)); };
+
+  if (isAdminActor) {
+    // المدير يرى الجميع: مسحٌ كاملٌ مرّةً (مستخدمٌ واحد)
+    db.prepare('SELECT * FROM idps').all().forEach(absorbHead);
+    db.prepare('SELECT * FROM idp_rows ORDER BY sort_order').all().forEach(absorbRow);
+  } else {
+    // مسحٌ مُنطّقٌ مفهرسٌ لموظّفي القارئ فقط (تقطيع IN تفادياً لحدّ المتغيّرات)
+    const CH = 800;
+    for (let i = 0; i < visibleIds.length; i += CH) {
+      const slice = visibleIds.slice(i, i + CH);
+      const place = slice.map(() => '?').join(',');
+      db.prepare(`SELECT * FROM idps WHERE employee_id IN (${place})`).all(...slice).forEach(absorbHead);
+      db.prepare(`SELECT * FROM idp_rows WHERE employee_id IN (${place}) ORDER BY sort_order`).all(...slice).forEach(absorbRow);
+    }
+  }
   res.json({ idps: byEmp });
 }
 

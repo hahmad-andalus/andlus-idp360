@@ -5,28 +5,46 @@ const { db } = require('../db');
 const perm = require('../config/permissions');
 
 // GET /api/impact  — كل بيانات قياس الأثر (مفتاح empId__rowId) — ضمن نطاق القارئ
+// v189: كان يمسح جدولَي الأثر كاملين في كلّ فتحةٍ للداشبورد ثمّ يُرشّح في الذاكرة —
+//   مسحٌ كاملٌ يحجب الخادم المتزامن للجميع. الآن مسحٌ مُنطّقٌ مفهرسٌ لموظّفي القارئ فقط
+//   (idx_impact_emp / idx_impactw_emp). المدير وحده يرى الكلّ. (نُبقي file_data مؤقّتاً كما
+//   هو حتّى لا نكسر عرض شواهد الأثر؛ نقله لجلبٍ عند الطلب خطوةٌ تالية تحتاج تعديل الواجهة.)
 function listImpact(req, res) {
   const actor = perm.loadUser(req.user.id);
-  const visible = new Set(
-    perm.loadAllUsers().filter(u => perm.canReadEmployee(actor, u)).map(u => u.id)
-  );
-  const scores = db.prepare('SELECT * FROM impact_scores').all().filter(s => visible.has(s.employee_id));
-  const witnesses = db.prepare('SELECT * FROM impact_witnesses').all().filter(w => visible.has(w.employee_id));
+  const isAdminActor = !!actor && (actor.role === 'admin' || actor.role === 'admin_assistant');
+
+  const visibleIds = [];
+  for (const u of perm.loadAllUsers()) {
+    if (perm.canReadEmployee(actor, u)) visibleIds.push(u.id);
+  }
+
   const result = {};
   const keyOf = (e, r) => `${e}__${r}`;
-  scores.forEach(s => {
+  const absorbScore = (s) => {
     const k = keyOf(s.employee_id, s.row_id);
     if (!result[k]) result[k] = { scores: {}, witnesses: [] };
     result[k].scores[s.item_index] = s.score;
-  });
-  witnesses.forEach(w => {
+  };
+  const absorbWitness = (w) => {
     const k = keyOf(w.employee_id, w.row_id);
     if (!result[k]) result[k] = { scores: {}, witnesses: [] };
-    // v166: نُعيد ملف الشاهد (base64) إن وُجد، ليظهر الشاهد الملفّيّ عند العودة
     const wt = { type: w.wtype, value: w.value || '' };
     if (w.file_data) wt.file = { data: w.file_data, name: w.file_name || '', type: w.file_type || '' };
     result[k].witnesses.push(wt);
-  });
+  };
+
+  if (isAdminActor) {
+    db.prepare('SELECT * FROM impact_scores').all().forEach(absorbScore);
+    db.prepare('SELECT * FROM impact_witnesses').all().forEach(absorbWitness);
+  } else {
+    const CH = 800;
+    for (let i = 0; i < visibleIds.length; i += CH) {
+      const slice = visibleIds.slice(i, i + CH);
+      const place = slice.map(() => '?').join(',');
+      db.prepare(`SELECT * FROM impact_scores WHERE employee_id IN (${place})`).all(...slice).forEach(absorbScore);
+      db.prepare(`SELECT * FROM impact_witnesses WHERE employee_id IN (${place})`).all(...slice).forEach(absorbWitness);
+    }
+  }
   res.json({ impact: result });
 }
 

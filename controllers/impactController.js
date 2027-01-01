@@ -4,47 +4,46 @@
 const { db } = require('../db');
 const perm = require('../config/permissions');
 
+// v193: ذاكرةٌ خامٌ مشتركةٌ قصيرة للجدولين (تمنع تكرار المسح الثقيل الذي كان يحجب الخادم
+//   أحاديّ الخيط عند تزاحم الفتحات) — دون أيّ تغييرٍ في منطق الرؤية. الترشيح بـ canReadEmployee
+//   يبقى لكلّ طلبٍ على حدة كما في الأصل، فتظهر بيانات كلّ متابعٍ كما كانت قبل أمس تماماً.
+//   تُبطَل فوراً عند أيّ حفظ أثرٍ (saveImpact) فلا يتأخّر ظهور الجديد.
+let _rawImpact = { at: 0, scores: null, witnesses: null };
+const IMPACT_CACHE_MS = 15000;
+function invalidateImpactCache() { _rawImpact = { at: 0, scores: null, witnesses: null }; }
+function _loadRawImpact() {
+  const now = Date.now();
+  if (_rawImpact.scores && now - _rawImpact.at < IMPACT_CACHE_MS) return _rawImpact;
+  const scores = db.prepare('SELECT * FROM impact_scores').all();
+  const witnesses = db.prepare('SELECT * FROM impact_witnesses').all();
+  _rawImpact = { at: now, scores, witnesses };
+  return _rawImpact;
+}
+
 // GET /api/impact  — كل بيانات قياس الأثر (مفتاح empId__rowId) — ضمن نطاق القارئ
-// v189: كان يمسح جدولَي الأثر كاملين في كلّ فتحةٍ للداشبورد ثمّ يُرشّح في الذاكرة —
-//   مسحٌ كاملٌ يحجب الخادم المتزامن للجميع. الآن مسحٌ مُنطّقٌ مفهرسٌ لموظّفي القارئ فقط
-//   (idx_impact_emp / idx_impactw_emp). المدير وحده يرى الكلّ. (نُبقي file_data مؤقّتاً كما
-//   هو حتّى لا نكسر عرض شواهد الأثر؛ نقله لجلبٍ عند الطلب خطوةٌ تالية تحتاج تعديل الواجهة.)
 function listImpact(req, res) {
   const actor = perm.loadUser(req.user.id);
-  const isAdminActor = !!actor && (actor.role === 'admin' || actor.role === 'admin_assistant');
-
-  const visibleIds = [];
-  for (const u of perm.loadAllUsers()) {
-    if (perm.canReadEmployee(actor, u)) visibleIds.push(u.id);
-  }
-
+  const visible = new Set(
+    perm.loadAllUsers().filter(u => perm.canReadEmployee(actor, u)).map(u => u.id)
+  );
+  const raw = _loadRawImpact();
+  const scores = raw.scores.filter(s => visible.has(s.employee_id));
+  const witnesses = raw.witnesses.filter(w => visible.has(w.employee_id));
   const result = {};
   const keyOf = (e, r) => `${e}__${r}`;
-  const absorbScore = (s) => {
+  scores.forEach(s => {
     const k = keyOf(s.employee_id, s.row_id);
     if (!result[k]) result[k] = { scores: {}, witnesses: [] };
     result[k].scores[s.item_index] = s.score;
-  };
-  const absorbWitness = (w) => {
+  });
+  witnesses.forEach(w => {
     const k = keyOf(w.employee_id, w.row_id);
     if (!result[k]) result[k] = { scores: {}, witnesses: [] };
+    // v166: نُعيد ملف الشاهد (base64) إن وُجد، ليظهر الشاهد الملفّيّ عند العودة
     const wt = { type: w.wtype, value: w.value || '' };
     if (w.file_data) wt.file = { data: w.file_data, name: w.file_name || '', type: w.file_type || '' };
     result[k].witnesses.push(wt);
-  };
-
-  if (isAdminActor) {
-    db.prepare('SELECT * FROM impact_scores').all().forEach(absorbScore);
-    db.prepare('SELECT * FROM impact_witnesses').all().forEach(absorbWitness);
-  } else {
-    const CH = 800;
-    for (let i = 0; i < visibleIds.length; i += CH) {
-      const slice = visibleIds.slice(i, i + CH);
-      const place = slice.map(() => '?').join(',');
-      db.prepare(`SELECT * FROM impact_scores WHERE employee_id IN (${place})`).all(...slice).forEach(absorbScore);
-      db.prepare(`SELECT * FROM impact_witnesses WHERE employee_id IN (${place})`).all(...slice).forEach(absorbWitness);
-    }
-  }
+  });
   res.json({ impact: result });
 }
 
@@ -85,7 +84,8 @@ function saveImpact(req, res) {
     });
   });
   tx();
+  invalidateImpactCache();   // v193: حفظٌ جديد → أبطِل الذاكرة ليظهر فوراً
   res.json({ ok: true });
 }
 
-module.exports = { listImpact, saveImpact };
+module.exports = { listImpact, saveImpact, invalidateImpactCache };

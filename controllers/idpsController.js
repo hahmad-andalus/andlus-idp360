@@ -23,37 +23,37 @@ function getIdp(req, res) {
   res.json({ idp: head || null, rows });
 }
 
+// v193: ذاكرةٌ خامٌ مشتركةٌ قصيرة للجدولين (تمنع تكرار المسح الثقيل الحاجب) — دون تغيير
+//   منطق الرؤية إطلاقاً. الترشيح بـ canReadEmployee يبقى لكلّ طلبٍ كما في الأصل.
+//   تُبطَل فوراً عند أيّ حفظ خطّة (saveIdp) فلا يتأخّر ظهور الجديد.
+let _rawIdps = { at: 0, heads: null, rows: null };
+const IDPS_CACHE_MS = 15000;
+function invalidateIdpsCache() { _rawIdps = { at: 0, heads: null, rows: null }; }
+function _loadRawIdps() {
+  const now = Date.now();
+  if (_rawIdps.heads && now - _rawIdps.at < IDPS_CACHE_MS) return _rawIdps;
+  const heads = db.prepare('SELECT * FROM idps').all();
+  const rows = db.prepare('SELECT * FROM idp_rows ORDER BY sort_order').all();
+  _rawIdps = { at: now, heads, rows };
+  return _rawIdps;
+}
+
 // GET /api/idps  — كل الخطط (للتقارير الإدارية) — مقصورة على نطاق القارئ
-// v189: كان يمسح جدولَي idps/idp_rows كاملين في كلّ فتحةٍ للداشبورد ثمّ يُرشّح في الذاكرة —
-//   مسحٌ كاملٌ يحجب الخادم المتزامن للجميع. الآن نمسح موظّفي القارئ فقط عبر الفهرس
-//   (idx_idprows_emp)، فيهبط حمل الموظّف العاديّ/مدير الفرع جذريّاً. المدير وحده يرى الكلّ.
 function listIdps(req, res) {
   const actor = perm.loadUser(req.user.id);
-  const isAdminActor = !!actor && (actor.role === 'admin' || actor.role === 'admin_assistant');
+  const visible = new Set(
+    perm.loadAllUsers().filter(u => perm.canReadEmployee(actor, u)).map(u => u.id)
+  );
 
-  const visibleIds = [];
-  for (const u of perm.loadAllUsers()) {
-    if (perm.canReadEmployee(actor, u)) visibleIds.push(u.id);
-  }
-
+  const raw = _loadRawIdps();
+  const heads = raw.heads.filter(h => visible.has(h.employee_id));
+  const allRows = raw.rows.filter(r => visible.has(r.employee_id));
   const byEmp = {};
-  const absorbHead = (h) => { byEmp[h.employee_id] = { ...byEmp[h.employee_id], ...h, plan: (byEmp[h.employee_id] && byEmp[h.employee_id].plan) || [] }; };
-  const absorbRow = (r) => { (byEmp[r.employee_id] || (byEmp[r.employee_id] = { employee_id: r.employee_id, plan: [] })).plan.push(mapRow(r)); };
-
-  if (isAdminActor) {
-    // المدير يرى الجميع: مسحٌ كاملٌ مرّةً (مستخدمٌ واحد)
-    db.prepare('SELECT * FROM idps').all().forEach(absorbHead);
-    db.prepare('SELECT * FROM idp_rows ORDER BY sort_order').all().forEach(absorbRow);
-  } else {
-    // مسحٌ مُنطّقٌ مفهرسٌ لموظّفي القارئ فقط (تقطيع IN تفادياً لحدّ المتغيّرات)
-    const CH = 800;
-    for (let i = 0; i < visibleIds.length; i += CH) {
-      const slice = visibleIds.slice(i, i + CH);
-      const place = slice.map(() => '?').join(',');
-      db.prepare(`SELECT * FROM idps WHERE employee_id IN (${place})`).all(...slice).forEach(absorbHead);
-      db.prepare(`SELECT * FROM idp_rows WHERE employee_id IN (${place}) ORDER BY sort_order`).all(...slice).forEach(absorbRow);
-    }
-  }
+  heads.forEach(h => { byEmp[h.employee_id] = { ...h, plan: [] }; });
+  allRows.forEach(r => {
+    if (!byEmp[r.employee_id]) byEmp[r.employee_id] = { employee_id: r.employee_id, plan: [] };
+    byEmp[r.employee_id].plan.push(mapRow(r));
+  });
   res.json({ idps: byEmp });
 }
 
@@ -123,6 +123,7 @@ function saveIdp(req, res) {
     });
   });
   tx();
+  invalidateIdpsCache();   // v193: حفظٌ جديد → أبطِل الذاكرة ليظهر فوراً
   res.json({ ok: true });
 }
 
@@ -137,4 +138,4 @@ function mapRow(r) {
   };
 }
 
-module.exports = { getIdp, listIdps, saveIdp };
+module.exports = { getIdp, listIdps, saveIdp, invalidateIdpsCache };

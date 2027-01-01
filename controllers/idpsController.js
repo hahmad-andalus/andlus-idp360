@@ -102,15 +102,30 @@ function saveIdp(req, res) {
         branch_finance_approved_at: b.branchFinanceApprovedAt || null,
       });
 
-    // البنود: نحذف القديمة ونُدرج الجديدة (أبسط وأضمن للاتساق)
-    db.prepare('DELETE FROM idp_rows WHERE employee_id = ?').run(empId);
+    // v194 (حرج): لا نحذف البنود حذفاً جارفاً. كان `DELETE FROM idp_rows WHERE employee_id`
+    //   يُطلق ON DELETE CASCADE على impact_scores/impact_witnesses (row_id يشير لـidp_rows)،
+    //   فيمحو قياس الأثر وشواهده في كلّ حفظ/اعتماد خطّة — فقدٌ صامتٌ للبيانات. الآن ندمج:
+    //   نحتفظ بالبنود الباقية بمعرّفاتها (UPDATE في مكانها، فلا CASCADE)، نُدرج الجديدة،
+    //   ونحذف فقط البنود المُزالة فعلاً. بذا يبقى row_id ثابتاً للبنود المستمرّة، فيبقى أثرها.
+    const existingIds = new Set(
+      db.prepare('SELECT id FROM idp_rows WHERE employee_id = ?').all(empId).map(r => r.id)
+    );
+    const keptIds = new Set();
+
+    const upd = db.prepare(`UPDATE idp_rows SET
+        cat=@cat, comp=@comp, need_source=@need_source, train_method=@train_method,
+        program_name=@program_name, provider=@provider, url=@url, cost=@cost, hours=@hours,
+        target_date=@target_date, eval_method=@eval_method, status=@status,
+        supervisor_note=@supervisor_note, sort_order=@sort_order
+      WHERE id=@id AND employee_id=@employee_id`);
     const ins = db.prepare(`INSERT INTO idp_rows
       (id, employee_id, cat, comp, need_source, train_method, program_name, provider, url, cost, hours, target_date, eval_method, status, supervisor_note, sort_order)
       VALUES (@id,@employee_id,@cat,@comp,@need_source,@train_method,@program_name,@provider,@url,@cost,@hours,@target_date,@eval_method,@status,@supervisor_note,@sort_order)`);
+
     plan.forEach((r, i) => {
-      ins.run({
-        id: r.id || crypto.randomUUID(),
-        employee_id: empId,
+      const rid = r.id || crypto.randomUUID();
+      const row = {
+        id: rid, employee_id: empId,
         cat: r.cat || null, comp: r.comp || null,
         need_source: r.needSource || null, train_method: r.trainMethod || null,
         program_name: r.programName || null, provider: r.provider || null,
@@ -119,8 +134,19 @@ function saveIdp(req, res) {
         status: r.status || 'لم يتم التنفيذ',
         supervisor_note: (r.supervisorNote != null ? r.supervisorNote : null), // v153
         sort_order: i,
-      });
+      };
+      if (existingIds.has(rid)) upd.run(row);   // تحديثٌ في المكان — لا CASCADE على الأثر
+      else ins.run(row);
+      keptIds.add(rid);
     });
+
+    // حذف البنود المُزالة فعلاً فقط (غير الموجودة في الخطة الجديدة).
+    //   ملاحظة: حذفُ بندٍ مُزالٍ يمحو أثره عمداً (CASCADE) — وهو سلوكٌ صحيح: البند لم يعد موجوداً.
+    const toDelete = [...existingIds].filter(id => !keptIds.has(id));
+    if (toDelete.length) {
+      const delStmt = db.prepare('DELETE FROM idp_rows WHERE id=? AND employee_id=?');
+      for (const id of toDelete) delStmt.run(id, empId);
+    }
   });
   tx();
   invalidateIdpsCache();   // v193: حفظٌ جديد → أبطِل الذاكرة ليظهر فوراً

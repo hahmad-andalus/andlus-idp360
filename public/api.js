@@ -376,6 +376,10 @@
       role: u.role, roleSubtype: u.roleSubtype || u.role_subtype || null, job: u.job, branch: u.branch, stage: u.stage,
       supervisorType: u.supervisor_type, supervisorId: u.supervisor_id,
       stageManagerId: u.stage_manager_id,
+      // v195: كان هذان الحقلان يسقطان في التحويل فترتدّ خانة «منح دور المشرف التعليمي
+      //   (للمسار العالمي)» بعد الحفظ رغم حفظها في القاعدة (نفس نمط نقص الحقول في v174/v178).
+      isEduSupervisorRole: !!(u.isEduSupervisorRole || u.is_edu_supervisor_role),
+      eduSupervisorId: u.eduSupervisorId || u.edu_supervisor_id || null,
       branches: u.branches || [], stages: u.stages || [], peerIds: u.peerIds || [],
     };
   }
